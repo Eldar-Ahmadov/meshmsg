@@ -267,12 +267,8 @@ impl AttachmentStorage {
         let index_result = tokio::task::spawn_blocking(move || load_attachment_index(&index_dir))
             .await
             .context("attachment index load task failed")?;
-        let live = collect_storage_tags_bounded(&store).await?;
-        anyhow::ensure!(
-            live.len() <= MAX_ATTACHMENT_TAGS,
-            "attachment tag capacity exceeded: {} pins found, maximum is {MAX_ATTACHMENT_TAGS}; remove pins with a compatible older daemon or restore from backup",
-            live.len()
-        );
+        let mut stale = Vec::new();
+        let live = collect_storage_tags_bounded(&store, Some(&mut stale)).await?;
         let mut index = match index_result {
             Ok(index) => index,
             Err(error)
@@ -283,13 +279,33 @@ impl AttachmentStorage {
                     }) =>
             {
                 anyhow::ensure!(
-                    live.is_empty(),
+                    live.is_empty() && stale.is_empty(),
                     "attachment retention index is missing while managed attachment pins exist; restore attachment-retention-v1.json from current state or remove the pins with a compatible older daemon"
                 );
                 AttachmentRetentionIndex::default()
             }
             Err(error) => return Err(error),
         };
+        // Only repair after the bounded scan and index validation both succeed.
+        // Sync deletions before writing the index so an interrupted repair can
+        // reconcile any leftover index entries on the next startup.
+        if !stale.is_empty() {
+            for name in &stale {
+                store
+                    .tags()
+                    .delete(name.as_bytes())
+                    .await
+                    .with_context(|| format!("remove stale attachment pin {name}"))?;
+            }
+            store
+                .sync_db()
+                .await
+                .context("sync stale attachment pin removals")?;
+            eprintln!(
+                "warning: removed {} attachment pin(s) referencing incomplete or missing data",
+                stale.len()
+            );
+        }
         let now = unix_timestamp_ms()?;
         let tags = live
             .into_iter()
@@ -640,7 +656,7 @@ impl AttachmentStorage {
             .lock()
             .expect("attachment storage state poisoned")
             .accounting_healthy = false;
-        let tags = collect_storage_tags_bounded(&self.store)
+        let tags = collect_storage_tags_bounded(&self.store, None)
             .await?
             .into_iter()
             .map(|tag| (tag.name.clone(), tag))
@@ -1083,23 +1099,40 @@ async fn complete_blob_size(
     store: &Store,
     hash_and_format: iroh_blobs::HashAndFormat,
 ) -> Result<u64> {
+    require_complete_blob_size(blob_status(store, hash_and_format).await?)
+}
+
+async fn blob_status(
+    store: &Store,
+    hash_and_format: iroh_blobs::HashAndFormat,
+) -> Result<iroh_blobs::api::proto::BlobStatus> {
     anyhow::ensure!(
         hash_and_format.format == BlobFormat::Raw,
         "unsupported hash_seq attachment format"
     );
-    match store.blobs().status(hash_and_format.hash).await {
-        Ok(iroh_blobs::api::proto::BlobStatus::Complete { size }) => Ok(size),
-        Ok(iroh_blobs::api::proto::BlobStatus::Partial { size }) => {
+    store
+        .blobs()
+        .status(hash_and_format.hash)
+        .await
+        .context("query attachment blob completeness")
+}
+
+fn require_complete_blob_size(status: iroh_blobs::api::proto::BlobStatus) -> Result<u64> {
+    use iroh_blobs::api::proto::BlobStatus;
+    match status {
+        BlobStatus::Complete { size } => Ok(size),
+        BlobStatus::Partial { size } => {
             anyhow::bail!("attachment blob is incomplete (reported size {size:?})")
         }
-        Ok(iroh_blobs::api::proto::BlobStatus::NotFound) => {
-            anyhow::bail!("attachment blob is missing")
-        }
-        Err(error) => Err(anyhow::Error::new(error).context("query attachment blob completeness")),
+        BlobStatus::NotFound => anyhow::bail!("attachment blob is missing"),
     }
 }
 
-async fn collect_storage_tags_bounded(store: &Store) -> Result<Vec<StorageTag>> {
+async fn collect_storage_tags_bounded(
+    store: &Store,
+    mut stale: Option<&mut Vec<String>>,
+) -> Result<Vec<StorageTag>> {
+    use iroh_blobs::api::proto::BlobStatus;
     let mut stream = store
         .tags()
         .list_prefix(BLOB_TAG_PREFIX)
@@ -1107,6 +1140,7 @@ async fn collect_storage_tags_bounded(store: &Store) -> Result<Vec<StorageTag>> 
         .context("list attachment tags for storage reconciliation")?;
     let mut result = Vec::new();
     let mut scanned = 0_usize;
+    let mut managed = 0_usize;
     while let Some(item) = stream.next().await {
         scanned += 1;
         anyhow::ensure!(
@@ -1117,8 +1151,9 @@ async fn collect_storage_tags_bounded(store: &Store) -> Result<Vec<StorageTag>> 
         let Some(parsed) = parse_pinned_blob_tag(tag.name.as_ref()) else {
             continue;
         };
+        managed += 1;
         anyhow::ensure!(
-            result.len() < MAX_ATTACHMENT_TAGS,
+            managed <= MAX_ATTACHMENT_TAGS,
             "attachment tag capacity exceeded: more than {MAX_ATTACHMENT_TAGS} pins"
         );
         anyhow::ensure!(
@@ -1132,8 +1167,16 @@ async fn collect_storage_tags_bounded(store: &Store) -> Result<Vec<StorageTag>> 
             hash: tag.hash,
             format: tag.format,
         };
-        let size = complete_blob_size(store, hash_and_format)
+        let status = blob_status(store, hash_and_format)
             .await
+            .with_context(|| format!("query attachment blob for tag {name}"))?;
+        if matches!(status, BlobStatus::Partial { .. } | BlobStatus::NotFound) {
+            if let Some(stale) = &mut stale {
+                stale.push(name);
+                continue;
+            }
+        }
+        let size = require_complete_blob_size(status)
             .with_context(|| format!("validate complete attachment blob for tag {name}"))?;
         result.push(StorageTag {
             name,
@@ -1321,7 +1364,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn incomplete_and_missing_pins_fail_closed_then_restart_accounts_completion() {
+    async fn startup_removes_incomplete_and_missing_pins_without_touching_complete_pins() {
         let (root, state, store) = lifecycle_test_store("incomplete-reconcile").await;
         let data = vec![9_u8; 64 * 1024];
         let partial_ranges = bao_tree::ChunkRanges::chunks(0..1);
@@ -1335,10 +1378,11 @@ mod tests {
             store.blobs().status(hash).await.unwrap(),
             iroh_blobs::api::proto::BlobStatus::Partial { .. }
         ));
-        let partial_tag = outbound_blob_tag(
+        let partial_tag = tags::inbound_blob_tag(
+            iroh::SecretKey::generate().public(),
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1",
             AttachmentKind::File,
-            "partial",
+            "video.mp4",
         );
         store
             .tags()
@@ -1350,59 +1394,7 @@ mod tests {
         assert!(listed.is_empty());
         assert!(truncated);
         assert_eq!(item_errors, 1, "partial blob must be an item error");
-        let error = AttachmentStorage::open(
-            store.clone(),
-            root.join("blobs"),
-            &state,
-            data.len() as u64,
-            0,
-            0,
-        )
-        .await
-        .err()
-        .expect("partial tagged blob must fail closed");
-        assert!(format!("{error:#}").contains("incomplete"));
 
-        let all = bao_tree::ChunkRanges::all();
-        let (_, complete) = encoded_bao(&data, &all);
-        store
-            .blobs()
-            .import_bao_bytes(hash, all, complete)
-            .await
-            .unwrap();
-        let storage = AttachmentStorage::open(
-            store.clone(),
-            root.join("blobs"),
-            &state,
-            data.len() as u64,
-            0,
-            0,
-        )
-        .await
-        .unwrap();
-        assert_eq!(storage.status().tagged_bytes, data.len() as u64);
-        assert!(storage
-            .admit_pin(
-                "meshmsg/out/v1/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb1/file/eA",
-                iroh_blobs::HashAndFormat::raw(iroh_blobs::Hash::new(b"x")),
-                1,
-            )
-            .is_err());
-        drop(storage);
-        let restarted = AttachmentStorage::open(
-            store.clone(),
-            root.join("blobs"),
-            &state,
-            data.len() as u64,
-            0,
-            0,
-        )
-        .await
-        .unwrap();
-        assert_eq!(restarted.status().tagged_bytes, data.len() as u64);
-        drop(restarted);
-
-        store.tags().delete(partial_tag.as_bytes()).await.unwrap();
         let missing_hash = iroh_blobs::Hash::new(b"not stored");
         let missing_tag = outbound_blob_tag(
             "ccccccccccccccccccccccccccccccc1",
@@ -1417,12 +1409,55 @@ mod tests {
             )
             .await
             .unwrap();
-        store.sync_db().await.unwrap();
+        let complete_tag = outbound_blob_tag(
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb1",
+            AttachmentKind::File,
+            "complete",
+        );
+        pin_test_blob(
+            &store,
+            &root,
+            b"complete",
+            std::slice::from_ref(&complete_tag),
+        )
+        .await;
+        let mut index = AttachmentRetentionIndex::default();
+        for name in [&partial_tag, &missing_tag, &complete_tag] {
+            index.created_at_ms.insert(name.clone(), 1);
+        }
+
+        std::fs::remove_file(state.join(ATTACHMENT_INDEX_NAME)).unwrap();
         let error = AttachmentStorage::open(store.clone(), root.join("blobs"), &state, 100, 0, 0)
             .await
             .err()
-            .expect("missing tagged blob must fail closed");
-        assert!(format!("{error:#}").contains("missing"));
+            .expect("startup repair must not bypass index validation");
+        assert!(format!("{error:#}").contains("retention index is missing"));
+        for name in [&partial_tag, &missing_tag] {
+            assert!(store.tags().get(name.as_bytes()).await.unwrap().is_some());
+        }
+        persist_attachment_index(&state, &index).unwrap();
+
+        for _ in 0..2 {
+            let storage =
+                AttachmentStorage::open(store.clone(), root.join("blobs"), &state, 100, 0, 0)
+                    .await
+                    .unwrap();
+            assert_eq!(storage.status().tagged_bytes, 8);
+            assert_eq!(storage.status().tags, 1);
+            for name in [&partial_tag, &missing_tag] {
+                assert!(store.tags().get(name.as_bytes()).await.unwrap().is_none());
+            }
+            assert!(store
+                .tags()
+                .get(complete_tag.as_bytes())
+                .await
+                .unwrap()
+                .is_some());
+            assert_eq!(
+                load_attachment_index(&state).unwrap().created_at_ms,
+                BTreeMap::from([(complete_tag.clone(), 1)])
+            );
+        }
         drop(store);
         let _ = std::fs::remove_dir_all(root);
     }
