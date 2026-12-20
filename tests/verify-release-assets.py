@@ -6,17 +6,23 @@ import hashlib
 import pathlib
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
 import zipfile
 
+# (target, archive suffix, binary name, platform); the platform is also the
+# name of the build job's artifact directory under --incoming.
 TARGETS = (
-    ("x86_64-unknown-linux-gnu", ".tar.gz", "meshmsg"),
-    ("x86_64-unknown-linux-musl", ".tar.gz", "meshmsg"),
-    ("x86_64-pc-windows-msvc", ".zip", "meshmsg.exe"),
+    ("x86_64-unknown-linux-gnu", ".tar.gz", "meshmsg", "linux"),
+    ("x86_64-unknown-linux-musl", ".tar.gz", "meshmsg", "linux"),
+    ("x86_64-pc-windows-msvc", ".zip", "meshmsg.exe", "windows"),
+    ("aarch64-linux-android", ".tar.gz", "meshmsg", "android"),
 )
+PLATFORMS = ("linux", "windows", "android")
+ANDROID_LINKER = b"/system/bin/linker64"
 ROOT_FILES = {"README.md", "LICENSE-MIT", "LICENSE-APACHE"}
 
 
@@ -30,6 +36,43 @@ def digest(path: pathlib.Path) -> str:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             value.update(chunk)
     return value.hexdigest()
+
+
+def inspect_android_elf(path: pathlib.Path) -> None:
+    """Require a 64-bit little-endian AArch64 PIE that bionic's linker loads,
+    with segments aligned for devices that use 16 KiB pages.
+
+    The binary cannot run on the x86-64 build host, so its headers stand in for
+    the version smoke test used on the other platforms.
+    """
+    data = path.read_bytes()
+    if len(data) < 64 or data[:6] != b"\x7fELF\x02\x01":
+        fail(f"{path.name}: not a 64-bit little-endian ELF file")
+    kind, machine = struct.unpack_from("<HH", data, 16)
+    if machine != 183:
+        fail(f"{path.name}: ELF machine {machine} is not AArch64")
+    if kind != 3:
+        fail(f"{path.name}: Android requires a position-independent executable")
+    (offset,) = struct.unpack_from("<Q", data, 32)
+    size, count = struct.unpack_from("<HH", data, 54)
+    interpreters, loads = [], 0
+    for index in range(count):
+        start = offset + index * size
+        if size < 56 or start + size > len(data):
+            fail(f"{path.name}: truncated ELF program headers")
+        (segment,) = struct.unpack_from("<I", data, start)
+        if segment == 1:
+            loads += 1
+            (alignment,) = struct.unpack_from("<Q", data, start + 48)
+            if alignment < 16384:
+                fail(f"{path.name}: loadable segment alignment {alignment} is below 16 KiB pages")
+        if segment == 3:
+            file_offset, _, _, file_size = struct.unpack_from("<QQQQ", data, start + 8)
+            interpreters.append(data[file_offset:file_offset + file_size].rstrip(b"\0"))
+    if not loads:
+        fail(f"{path.name}: ELF file has no loadable segment")
+    if interpreters != [ANDROID_LINKER]:
+        fail(f"{path.name}: ELF interpreter is {interpreters}, not bionic's {ANDROID_LINKER.decode()}")
 
 
 def expected_files(source: pathlib.Path, root: str, binary: str) -> set[str]:
@@ -90,6 +133,8 @@ def inspect_archive(archive: pathlib.Path, source: pathlib.Path, tag: str, targe
             built = binary_root / target / "release" / binary
             if digest(packaged_binary) != digest(built):
                 fail(f"{archive.name}: packaged binary differs from final built binary")
+        if target.endswith("-android"):
+            inspect_android_elf(packaged_binary)
         if execute:
             if suffix == ".tar.gz":
                 packaged_binary.chmod(0o755)
@@ -106,7 +151,7 @@ def expected_name(tag: str, target: str, suffix: str) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--platform", choices=("linux", "windows", "all"), required=True)
+    parser.add_argument("--platform", choices=(*PLATFORMS, "all"), required=True)
     parser.add_argument("--tag", required=True)
     parser.add_argument("--source", type=pathlib.Path, default=pathlib.Path("."))
     parser.add_argument("--dist", type=pathlib.Path, required=True)
@@ -115,29 +160,29 @@ def main() -> int:
     parser.add_argument("--execute", action="store_true")
     args = parser.parse_args()
     try:
-        selected = [item for item in TARGETS if args.platform == "all" or
-                    (args.platform == "linux") == item[0].startswith("x86_64-unknown-linux")]
+        if args.execute and args.platform == "android":
+            fail("Android binaries cannot be executed on the build host")
+        selected = [item for item in TARGETS if args.platform in ("all", item[3])]
         if args.platform == "all":
             if args.incoming is None:
                 fail("--incoming is required for publisher consolidation")
-            linux_dir, windows_dir = args.incoming / "linux", args.incoming / "windows"
-            linux_expected = {expected_name(args.tag, *item[:2]) for item in TARGETS[:2]}
-            windows_expected = {expected_name(args.tag, *TARGETS[2][:2])}
-            for directory, expected in ((linux_dir, linux_expected), (windows_dir, windows_expected)):
+            for platform in PLATFORMS:
+                directory = args.incoming / platform
+                expected = {expected_name(args.tag, *item[:2]) for item in TARGETS if item[3] == platform}
                 actual = {path.name for path in directory.iterdir()} if directory.is_dir() else set()
                 if actual != expected or any(not path.is_file() for path in directory.iterdir()):
                     fail(f"artifact {directory.name} contents differ: expected={sorted(expected)} actual={sorted(actual)}")
             args.dist.mkdir(parents=True, exist_ok=True)
             if any(args.dist.iterdir()):
                 fail("publisher dist directory must start empty")
-            for directory in (linux_dir, windows_dir):
-                for path in directory.iterdir():
+            for platform in PLATFORMS:
+                for path in (args.incoming / platform).iterdir():
                     shutil.copy2(path, args.dist / path.name)
         actual_names = {path.name for path in args.dist.iterdir()} if args.dist.is_dir() else set()
-        expected_names = {expected_name(args.tag, target, suffix) for target, suffix, _ in selected}
+        expected_names = {expected_name(args.tag, target, suffix) for target, suffix, _, _ in selected}
         if actual_names != expected_names:
             fail(f"dist archive set differs: expected={sorted(expected_names)} actual={sorted(actual_names)}")
-        for target, suffix, binary in selected:
+        for target, suffix, binary, _ in selected:
             inspect_archive(args.dist / expected_name(args.tag, target, suffix), args.source, args.tag,
                             target, suffix, binary, args.execute, args.binary_root)
     except (OSError, ValueError, tarfile.TarError, zipfile.BadZipFile) as error:

@@ -54,12 +54,21 @@ pub(super) async fn start(
     // Each MemoryLookup owns one source so presence cleanup cannot erase another.
     let lookup = MemoryLookup::with_provenance("meshmsg_stable");
     let presence_lookup = MemoryLookup::with_provenance("meshmsg_presence");
-    let endpoint = Endpoint::builder(presets::N0)
+    let builder = Endpoint::builder(presets::N0)
         .secret_key(secret.clone())
         .address_lookup(lookup.clone())
-        .address_lookup(presence_lookup.clone())
-        .bind()
-        .await?;
+        .address_lookup(presence_lookup.clone());
+    // Iroh reads Android's DNS servers through a Java VM, which a command-line
+    // process in Termux does not have: every attempt panics inside ndk-context
+    // and is caught, but still prints the panic. Skip the attempt and resolve
+    // through iroh's public fallback nameservers, which it would end up using.
+    #[cfg(target_os = "android")]
+    let builder = builder.dns_resolver(
+        iroh::dns::DnsResolver::builder()
+            .with_fallback_mode(iroh::dns::FallbackMode::IfSystemEmpty)
+            .build(),
+    );
+    let endpoint = builder.bind().await?;
     let gossip = Gossip::builder()
         .alpn(gossip::ALPN)
         .max_message_size(gossip::MAX_MESSAGE_SIZE)

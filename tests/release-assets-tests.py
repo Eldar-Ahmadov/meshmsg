@@ -4,6 +4,7 @@
 import argparse
 import pathlib
 import shutil
+import struct
 import subprocess
 import tarfile
 import tempfile
@@ -16,6 +17,18 @@ TARGETS = (
     ("x86_64-unknown-linux-musl", ".tar.gz", "meshmsg"),
     ("x86_64-pc-windows-msvc", ".zip", "meshmsg.exe"),
 )
+ANDROID = ("aarch64-linux-android", ".tar.gz", "meshmsg")
+
+
+def android_elf(machine: int = 183, kind: int = 3, interpreter: bytes = b"/system/bin/linker64",
+                alignment: int = 16384) -> bytes:
+    """Smallest header set the verifier inspects: ELF64 header, PT_INTERP, PT_LOAD."""
+    path = interpreter + b"\0"
+    header = b"\x7fELF\x02\x01\x01" + bytes(9) + struct.pack(
+        "<HHIQQQIHHHHHH", kind, machine, 1, 0, 64, 0, 0, 64, 56, 2, 0, 0, 0)
+    size = 176 + len(path)
+    return (header + struct.pack("<IIQQQQQQ", 3, 4, 176, 0, 0, len(path), len(path), 1)
+            + struct.pack("<IIQQQQQQ", 1, 5, 0, 0, 0, size, size, alignment) + path)
 
 
 def run(args: list[str], ok: bool = True) -> None:
@@ -81,12 +94,44 @@ with tempfile.TemporaryDirectory(prefix="meshmsg-release-assets-") as directory:
     incoming = base / "incoming"
     (incoming / "linux").mkdir(parents=True)
     (incoming / "windows").mkdir()
+    (incoming / "android").mkdir()
     for archive in dist.iterdir():
         destination = incoming / ("linux" if archive.name.endswith(".tar.gz") else "windows") / archive.name
         shutil.copy2(archive, destination)
+
+    # Android binaries are inspected rather than executed: only an AArch64 PIE
+    # naming bionic's linker passes, and --execute is refused outright.
+    android_dist, android_binary = base / "android-dist", base / "android-meshmsg"
+    android_dist.mkdir()
+    android_args = ["python3", str(VERIFIER), "--platform", "android", "--tag", tag, "--source", str(ROOT),
+                    "--dist", str(android_dist), "--binary-root", str(binary_root)]
+    rejected = {
+        "x86-64 machine": android_elf(machine=62),
+        "non-PIE executable": android_elf(kind=2),
+        "4 KiB page alignment": android_elf(alignment=4096),
+        "glibc interpreter": android_elf(interpreter=b"/lib/ld-linux-aarch64.so.1"),
+        "host script": source_binary.read_bytes(),
+    }
+    for content in rejected.values():
+        android_binary.write_bytes(content)
+        make_archive(android_dist, binary_root, android_binary, tag, *ANDROID)
+        run(android_args, ok=False)
+    android_binary.write_bytes(android_elf())
+    make_archive(android_dist, binary_root, android_binary, tag, *ANDROID)
+    run(android_args)
+    run(android_args + ["--execute"], ok=False)
+    for archive in android_dist.iterdir():
+        shutil.copy2(archive, incoming / "android" / archive.name)
     consolidated = base / "consolidated"
     run(["python3", str(VERIFIER), "--platform", "all", "--tag", tag,
          "--source", str(ROOT), "--incoming", str(incoming), "--dist", str(consolidated)])
+
+    # Every platform's artifact is mandatory for publication.
+    held = base / "held-android"
+    (incoming / "android").rename(held)
+    run(["python3", str(VERIFIER), "--platform", "all", "--tag", tag,
+         "--source", str(ROOT), "--incoming", str(incoming), "--dist", str(base / "no-android")], ok=False)
+    held.rename(incoming / "android")
 
     (incoming / "linux/EXTRA").write_text("unexpected", encoding="utf-8")
     run(["python3", str(VERIFIER), "--platform", "all", "--tag", tag,

@@ -13,6 +13,7 @@ mod ids;
 mod invite;
 mod ipc;
 mod message;
+mod no_replace;
 mod node;
 mod output;
 mod persistent;

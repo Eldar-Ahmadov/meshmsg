@@ -19,6 +19,19 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Eldar-Ah
 
 Review [`install.sh`](../install.sh) before piping it to a shell. Unsupported operating systems or architectures fail without downloading an archive.
 
+## Android (Termux)
+
+The same installer works inside [Termux](https://termux.dev) on 64-bit ARM devices running Android 9 (API level 28) or newer:
+
+```sh
+pkg install curl
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Eldar-Ahmadov/meshmsg/main/install.sh | bash
+```
+
+There it downloads the `aarch64-linux-android` archive and installs `meshmsg` to `$PREFIX/bin`, which Termux already has on `PATH`. State lives in `~/.local/share/meshmsg` inside Termux's private storage.
+
+Android stops background processes aggressively. To keep a node reachable while the screen is off, run `termux-wake-lock` and exempt Termux from battery optimisation. The Android binary is cross-compiled and its ELF headers are inspected in CI, but it is not executed there.
+
 ## Install from source
 
 From a local checkout:
@@ -44,6 +57,7 @@ Release archives are provided for:
 - `x86_64-unknown-linux-gnu`
 - `x86_64-unknown-linux-musl`
 - `x86_64-pc-windows-msvc`
+- `aarch64-linux-android` (Termux, Android 9 or newer)
 
 Download a release and verify it against `SHA256SUMS`:
 

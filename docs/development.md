@@ -62,6 +62,20 @@ The workflow allows 130 minutes,
 including setup/build/cleanup, while the driver rejects an inventory above its
 115-minute command budget.
 
+Verification also cross-builds and links `aarch64-linux-android` for Termux. To
+reproduce it, install Android NDK r27d (revision 27.3.13750724) and run:
+
+```sh
+rustup target add aarch64-linux-android
+export ANDROID_NDK_HOME=/path/to/android-ndk-r27d
+export $(scripts/android-ndk-env.sh)
+cargo build --locked --target aarch64-linux-android
+```
+
+The script pins the NDK revision and API level 28, the first whose bionic
+exports the `syncfs` that iroh-blobs links, and aligns segments for devices
+with 16 KiB pages.
+
 The networking harnesses require working Iroh networking. Native Windows
 verification also runs `tests/integration-attachments-windows.ps1` against two
 isolated daemons. It shares and downloads a signed file offer in a local temporary

@@ -553,7 +553,7 @@ impl StagedFile {
     /// Removes the staging name after the destination has committed.
     pub fn cleanup(mut self) -> Result<()> {
         let path = self.0.take().expect("staged file path was consumed");
-        match fs::remove_file(&path) {
+        match crate::no_replace::remove_staging(&path) {
             Ok(()) => Ok(()),
             Err(error) => {
                 // Restore ownership so Drop performs one final best-effort retry.
@@ -599,14 +599,15 @@ pub fn sync_staged_file(staging: &Path) -> Result<()> {
         .with_context(|| format!("sync staged output {}", staging.display()))
 }
 
-/// Atomically creates the destination name without removing the staging name.
+/// Atomically creates the destination name. The staging name remains, except
+/// on Android, where hard links are unavailable and it is moved instead.
 pub fn link_file_no_clobber(staging: &Path, destination: &Path) -> Result<()> {
     anyhow::ensure!(
         !destination.exists(),
         "output already exists: {}",
         destination.display()
     );
-    fs::hard_link(staging, destination).with_context(|| {
+    crate::no_replace::install_file(staging, destination).with_context(|| {
         format!(
             "install output without overwriting {}",
             destination.display()

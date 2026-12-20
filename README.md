@@ -19,7 +19,7 @@ Or install from a local checkout:
 cargo install --locked --path .
 ```
 
-See [Installation](docs/installation.md) for Git-revision installs, manual release verification, supported targets, and state-directory configuration.
+The same command works in Termux on 64-bit ARM Android. See [Installation](docs/installation.md) for Git-revision installs, manual release verification, supported targets, and state-directory configuration.
 
 ## Quick start
 

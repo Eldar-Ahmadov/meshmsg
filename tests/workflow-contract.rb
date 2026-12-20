@@ -90,7 +90,7 @@ def validate(ci, verification, release, inventory)
   assert(triggers(verification).keys == ["workflow_call"], "verification trigger must be workflow_call only")
   assert(verification["permissions"] == { "contents" => "read" }, "verification must be read-only")
   jobs = verification.fetch("jobs")
-  expected_jobs = %w[workflow-contract rust-linux windows-rust dependency-policy linux-integration required]
+  expected_jobs = %w[workflow-contract rust-linux windows-rust android-build dependency-policy linux-integration required]
   assert(jobs.keys.sort == expected_jobs.sort, "verification job inventory changed")
   (expected_jobs - ["required"]).each { |id| assert_exact_checkout(jobs[id], "verification #{id}") }
   assert(jobs.dig("required", "name") == "Reusable verification aggregate", "reusable aggregate name changed")
@@ -123,6 +123,17 @@ def validate(ci, verification, release, inventory)
   assert(step_by_id(windows, "windows-exercise-dumpbin").fetch("run").include?("/headers target/debug/meshmsg.exe"),
          "regular Windows verification must exercise the resolved dumpbin")
   assert_order(windows, %w[windows-tests windows-clippy windows-build windows-attachment-integration windows-resolve-dumpbin windows-exercise-dumpbin])
+  android = jobs["android-build"]
+  assert(step_by_id(android, "android-toolchain").fetch("run").lines.map(&:strip).include?(
+           'scripts/android-ndk-env.sh >>"$GITHUB_ENV"'
+         ), "Android verification must use the pinned NDK environment")
+  assert_run(android, "android-build", "cargo build --locked --target aarch64-linux-android")
+  assert_order(android, %w[android-toolchain android-build])
+  %w[WORKFLOW_CONTRACT RUST_LINUX WINDOWS_RUST ANDROID_BUILD DEPENDENCY_POLICY LINUX_INTEGRATION].each do |result|
+    assert(jobs.dig("required", "steps", 0, "run").lines.map(&:strip).include?(%(test "$#{result}" = success)),
+           "reusable aggregate must require #{result}")
+  end
+
   policy = jobs["dependency-policy"]
   assert_run(policy, "cargo-audit", "cargo audit")
   assert_run(policy, "cargo-deny", "cargo deny check advisories bans licenses sources")
@@ -172,9 +183,9 @@ def validate(ci, verification, release, inventory)
          "only admission may read prior workflow attempt evidence")
   assert_run(release_jobs["validate-tag"], "release-eligibility",
              "bash tests/check-release-admission.sh \"$RELEASE_TAG\" \"$RELEASE_SHA\" \"$RUN_ID\" \"$RUN_ATTEMPT\"")
-  %w[validate-tag linux windows release].each { |id| assert_exact_checkout(release_jobs[id], "release #{id}") }
+  %w[validate-tag linux windows android release].each { |id| assert_exact_checkout(release_jobs[id], "release #{id}") }
   assert(!release_jobs.key?("audit-protections"), "release must not depend on removed main protection")
-  %w[linux windows].each do |id|
+  %w[linux windows android].each do |id|
     assert(release_jobs.dig(id, "needs") == "verification", "#{id} build must follow exact-SHA verification")
   end
   assert_order(release_jobs["linux"],
@@ -198,7 +209,21 @@ def validate(ci, verification, release, inventory)
   assert(windows_upload.dig("with", "name") == "release-windows" &&
          windows_upload.dig("with", "path") == "dist/meshmsg-${{ github.ref_name }}-x86_64-pc-windows-msvc.zip",
          "Windows artifact upload name changed")
-  assert(release_jobs.dig("release", "needs").sort == %w[linux windows], "publisher dependencies changed")
+  android_release = release_jobs["android"]
+  assert_order(android_release, %w[release-toolchain-android release-build-android release-package-android
+                                   release-inspect-android release-upload-android])
+  assert(step_by_id(android_release, "release-toolchain-android").fetch("run").lines.map(&:strip).include?(
+           'scripts/android-ndk-env.sh >>"$GITHUB_ENV"'
+         ), "Android release must use the pinned NDK environment")
+  assert_run(android_release, "release-build-android",
+             "cargo build --release --locked --target aarch64-linux-android")
+  assert_run(android_release, "release-inspect-android",
+             "python3 tests/verify-release-assets.py --platform android --tag \"$GITHUB_REF_NAME\" --dist dist --binary-root target")
+  android_upload = step_by_id(android_release, "release-upload-android")
+  assert(android_upload.dig("with", "name") == "release-android" &&
+         android_upload.dig("with", "path") == "dist/meshmsg-${{ github.ref_name }}-aarch64-linux-android.tar.gz",
+         "Android artifact upload name changed")
+  assert(release_jobs.dig("release", "needs").sort == %w[android linux windows], "publisher dependencies changed")
   assert(release_jobs.dig("release", "permissions") == { "contents" => "write" }, "publisher needs contents:write")
   release_jobs.each do |id, job|
     next if %w[release validate-tag].include?(id)
@@ -218,6 +243,16 @@ def validate(ci, verification, release, inventory)
          linux_download.dig("with", "path") == "incoming/linux", "publisher Linux download changed")
   assert(windows_download.dig("with", "name") == "release-windows" &&
          windows_download.dig("with", "path") == "incoming/windows", "publisher Windows download changed")
+  android_download = step_by_id(release_jobs["release"], "download-android")
+  assert(android_download.dig("with", "name") == "release-android" &&
+         android_download.dig("with", "path") == "incoming/android", "publisher Android download changed")
+  checksums = step_by_id(release_jobs["release"], "release-checksums").fetch("run")
+  %w[x86_64-unknown-linux-gnu.tar.gz x86_64-unknown-linux-musl.tar.gz x86_64-pc-windows-msvc.zip
+     aarch64-linux-android.tar.gz].each do |asset|
+    assert(checksums.include?(%("meshmsg-${GITHUB_REF_NAME}-#{asset}")), "checksums omit #{asset}")
+    assert(publish.include?(%("dist/meshmsg-${tag}-#{asset}")), "publication omits #{asset}")
+  end
+  assert(checksums.include?("-eq 4"), "checksum step must see exactly the four release archives")
   assert_run(release_jobs["release"], "release-assets",
              "python3 tests/verify-release-assets.py --platform all --tag \"$RELEASE_TAG\" --incoming incoming --dist dist")
   assert(!step_by_id(release_jobs["release"], "release-publish").fetch("env", {}).key?("RELEASE_PROTECTION_AUDIT_TOKEN"),
@@ -225,7 +260,7 @@ def validate(ci, verification, release, inventory)
   assert(!publish.include?("github-release-protections.sh"),
          "publisher must not require removed main protection")
   assert_order(release_jobs["release"],
-               %w[download-linux download-windows release-assets release-checksums release-publish])
+               %w[download-linux download-windows download-android release-assets release-checksums release-publish])
 end
 
 begin
@@ -257,6 +292,22 @@ begin
       smoke = steps.index { |step| step["id"] == "release-smoke-linux" }
       upload = steps.index { |step| step["id"] == "release-upload-linux" }
       steps[smoke], steps[upload] = steps[upload], steps[smoke]
+    end,
+    "Android inspection after upload" => lambda do |c, v, r, i|
+      steps = r["jobs"]["android"]["steps"]
+      inspect = steps.index { |step| step["id"] == "release-inspect-android" }
+      upload = steps.index { |step| step["id"] == "release-upload-android" }
+      steps[inspect], steps[upload] = steps[upload], steps[inspect]
+    end,
+    "Android check instead of linked build" => lambda do |c, v, r, i|
+      step_by_id(v["jobs"]["android-build"], "android-build")["run"] = "cargo check --locked --target aarch64-linux-android"
+    end,
+    "publisher without the Android artifact" => lambda do |c, v, r, i|
+      r["jobs"]["release"]["needs"].delete("android")
+    end,
+    "aggregate ignoring the Android build" => lambda do |c, v, r, i|
+      step = v["jobs"]["required"]["steps"][0]
+      step["run"] = step.fetch("run").sub(%(test "$ANDROID_BUILD" = success\n), "")
     end,
     "removed release verification" => lambda do |c, v, r, i|
       r["jobs"].delete("verification")

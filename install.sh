@@ -15,13 +15,27 @@ done
 
 case "$(uname -s)" in
   Linux) ;;
-  *) fail "unsupported operating system: $(uname -s) (only Linux release binaries are available through this installer)" ;;
+  *) fail "unsupported operating system: $(uname -s) (only Linux and Android/Termux release binaries are available through this installer)" ;;
 esac
 
-case "$(uname -m)" in
-  x86_64|amd64) readonly TARGET="x86_64-unknown-linux-musl" ;;
-  *) fail "unsupported architecture: $(uname -m) (available: x86_64)" ;;
-esac
+# Termux reports a Linux kernel but needs the bionic build, not the musl one.
+if [[ "$(uname -o 2>/dev/null || true)" == "Android" ]]; then
+  case "$(uname -m)" in
+    aarch64|arm64) readonly TARGET="aarch64-linux-android" ;;
+    *) fail "unsupported Android architecture: $(uname -m) (available: aarch64)" ;;
+  esac
+  if command -v getprop >/dev/null 2>&1; then
+    api_level=$(getprop ro.build.version.sdk 2>/dev/null || true)
+    if [[ "${api_level}" =~ ^[0-9]+$ ]] && (( api_level < 28 )); then
+      fail "Android 9 (API level 28) or newer is required; this device reports API level ${api_level}"
+    fi
+  fi
+else
+  case "$(uname -m)" in
+    x86_64|amd64) readonly TARGET="x86_64-unknown-linux-musl" ;;
+    *) fail "unsupported architecture: $(uname -m) (available: x86_64, and aarch64 on Android)" ;;
+  esac
+fi
 
 latest_url=$(curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location \
   --retry 3 --output /dev/null --write-out '%{url_effective}' "${RELEASES_URL}/latest")
@@ -53,6 +67,8 @@ tar -xzf "${work_dir}/${ARCHIVE}" -C "${work_dir}"
 
 if [[ -n "${MESHMSG_INSTALL_DIR:-}" ]]; then
   install_dir="${MESHMSG_INSTALL_DIR}"
+elif [[ "${TARGET}" == *-android && -n "${PREFIX:-}" && -d "${PREFIX}/bin" ]]; then
+  install_dir="${PREFIX}/bin" # Termux keeps user binaries here, already on PATH
 elif [[ "$(id -u)" -eq 0 ]]; then
   install_dir="/usr/local/bin"
 else

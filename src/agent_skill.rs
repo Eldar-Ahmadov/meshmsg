@@ -86,13 +86,13 @@ fn atomic_write(dir: &Path, destination: &Path, contents: &[u8], replace: bool) 
         if replace {
             atomic_replace(&temporary, destination)?;
         } else {
-            fs::hard_link(&temporary, destination).with_context(|| {
+            crate::no_replace::install_file(&temporary, destination).with_context(|| {
                 format!(
                     "install skill at {}; a file may already exist",
                     destination.display()
                 )
             })?;
-            fs::remove_file(&temporary)
+            crate::no_replace::remove_staging(&temporary)
                 .with_context(|| format!("remove temporary skill {}", temporary.display()))?;
         }
         sync_dir(dir)?;

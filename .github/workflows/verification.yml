@@ -100,6 +100,25 @@ jobs:
           & $env:DUMPBIN /headers target/debug/meshmsg.exe
           if ($LASTEXITCODE -ne 0) { throw "dumpbin failed with exit code $LASTEXITCODE" }
 
+  android-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install pinned toolchain target and pinned NDK linker
+        id: android-toolchain
+        run: |
+          rustup toolchain install 1.91.0 --profile minimal
+          rustup target add aarch64-linux-android
+          scripts/android-ndk-env.sh >>"$GITHUB_ENV"
+      # A full build, not a check: missing bionic symbols only fail at link time.
+      - name: Cross-build and link the locked Android (Termux) binary
+        id: android-build
+        run: cargo build --locked --target aarch64-linux-android
+
   dependency-policy:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -143,7 +162,7 @@ jobs:
   required:
     name: Reusable verification aggregate
     if: ${{ always() }}
-    needs: [workflow-contract, rust-linux, windows-rust, dependency-policy, linux-integration]
+    needs: [workflow-contract, rust-linux, windows-rust, android-build, dependency-policy, linux-integration]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
@@ -152,11 +171,13 @@ jobs:
           WORKFLOW_CONTRACT: ${{ needs['workflow-contract'].result }}
           RUST_LINUX: ${{ needs['rust-linux'].result }}
           WINDOWS_RUST: ${{ needs['windows-rust'].result }}
+          ANDROID_BUILD: ${{ needs['android-build'].result }}
           DEPENDENCY_POLICY: ${{ needs['dependency-policy'].result }}
           LINUX_INTEGRATION: ${{ needs['linux-integration'].result }}
         run: |
           test "$WORKFLOW_CONTRACT" = success
           test "$RUST_LINUX" = success
           test "$WINDOWS_RUST" = success
+          test "$ANDROID_BUILD" = success
           test "$DEPENDENCY_POLICY" = success
           test "$LINUX_INTEGRATION" = success

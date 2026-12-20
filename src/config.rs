@@ -418,7 +418,7 @@ fn atomic_install(
             atomic_replace(&temporary, &destination)?;
             sync_state_dir(dir)?;
         } else {
-            if let Err(error) = fs::hard_link(&temporary, &destination) {
+            if let Err(error) = crate::no_replace::install_file(&temporary, &destination) {
                 if error.kind() == std::io::ErrorKind::AlreadyExists
                     || fs::symlink_metadata(&destination).is_ok()
                 {
@@ -427,9 +427,9 @@ fn atomic_install(
                 return Err(error.into());
             }
             // Persist creation of the authoritative name before removing and
-            // durably cleaning up its same-filesystem temporary hard link.
+            // durably cleaning up its same-filesystem temporary name.
             sync_state_dir(dir)?;
-            fs::remove_file(&temporary)?;
+            crate::no_replace::remove_staging(&temporary)?;
             sync_state_dir(dir)?;
         }
         Ok(())
