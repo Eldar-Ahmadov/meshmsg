@@ -80,3 +80,20 @@ pub(crate) async fn run_daemon(dir: &Path, options: DaemonOptions) -> Result<()>
     node.resume_panic();
     result
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn node_defaults_are_the_daemon_command_defaults() {
+        let cli = crate::cli::Cli::try_parse_from(["meshmsg", "daemon"]).unwrap();
+        let crate::cli::Command::Daemon { options } = cli.command else {
+            panic!("expected the daemon command")
+        };
+        let mut defaults = NodeOptions::new("state");
+        defaults.serve_local_ipc = true;
+        assert_eq!(node_options(Path::new("state"), options), defaults);
+    }
+}

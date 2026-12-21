@@ -281,3 +281,242 @@ impl std::error::Error for SharedError {
         self.0.source()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! These drive a node only through its public API. Like the other node
+    //! tests they run a real endpoint on a fresh single-node topic, and they
+    //! skip only the wait for relay connectivity, so no internet is needed.
+
+    use super::*;
+    use crate::{alias::AliasConfig, config::State, config::StateLock};
+    use meshmsg_protocol::{BroadcastBody, ErrorCode, Event, OperationId, Outcome};
+    use std::{path::Path, time::Duration};
+
+    const DEADLINE: Duration = Duration::from_secs(30);
+
+    /// A freshly initialized single-node state directory.
+    fn fresh_state() -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("meshmsg-node-api-test-{}", rand::random::<u64>()));
+        let mut alias = AliasConfig::prepare(false).unwrap();
+        State::new_topic()
+            .save_new_with_alias(&dir, false, &mut alias)
+            .unwrap();
+        dir
+    }
+
+    async fn start_offline(options: NodeOptions) -> Result<Node> {
+        runtime::OFFLINE_STARTUP
+            .scope((), Node::start(options))
+            .await
+    }
+
+    async fn next_event(subscription: &mut Subscription) -> Option<Event> {
+        tokio::time::timeout(DEADLINE, subscription.next())
+            .await
+            .expect("subscription event within the deadline")
+    }
+
+    async fn assert_no_local_ipc(dir: &Path) {
+        #[cfg(unix)]
+        assert!(!dir.join("daemon.sock").exists());
+        assert!(crate::ipc::connect_daemon(dir).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn node_runs_through_the_public_api_without_local_ipc() {
+        let dir = fresh_state();
+        let node = start_offline(NodeOptions::new(&dir)).await.unwrap();
+
+        // No local IPC endpoint exists, but the node owns the state.
+        assert_no_local_ipc(&dir).await;
+        let contended = start_offline(NodeOptions::new(&dir)).await.unwrap_err();
+        assert!(
+            contended.to_string().contains("state is in use"),
+            "{contended:#}"
+        );
+
+        let Response::Status(status) = node.request(Request::Status).await.unwrap() else {
+            panic!("expected a status response")
+        };
+        assert!(status.validate().is_ok());
+
+        let mut subscription = node.subscribe().await.unwrap();
+        match next_event(&mut subscription).await {
+            Some(Event::Connected(connected)) => assert_eq!(connected.peer, status.peer),
+            other => panic!("expected connected first, got {other:?}"),
+        }
+        match next_event(&mut subscription).await {
+            Some(Event::PeersSnapshot(snapshot)) => {
+                assert_eq!(snapshot.self_peer.public_key, status.peer);
+                assert!(snapshot.peers.is_empty());
+            }
+            other => panic!("expected the peer snapshot second, got {other:?}"),
+        }
+
+        let operation_id = OperationId::new_random();
+        let body = BroadcastBody::new("hello from an embedded node").unwrap();
+        let send = Request::Send {
+            operation_id,
+            body: body.clone(),
+        };
+        let response = node.request(send.clone()).await.unwrap();
+        assert!(send.validate_response(&response).is_ok());
+        let Response::Queued(queued) = response else {
+            panic!("expected queued, got {response:?}")
+        };
+        assert_eq!(
+            (queued.operation_id, &queued.from, &queued.body),
+            (operation_id, &status.peer, &body)
+        );
+        // The subscriber sees the operation's announcement, and an exact
+        // retry replays the cached response.
+        assert_eq!(
+            next_event(&mut subscription).await,
+            Some(Event::Queued(queued.clone()))
+        );
+        assert_eq!(node.request(send).await.unwrap(), Response::Queued(queued));
+
+        // Requests the node does not execute never reach it.
+        for request in [
+            Request::Subscribe,
+            Request::Stop,
+            Request::Share {
+                operation_id: OperationId::new_random(),
+                path: "relative/path".into(),
+            },
+        ] {
+            assert!(node.request(request).await.is_err());
+        }
+
+        let other = node.clone();
+        tokio::time::timeout(DEADLINE, node.stop())
+            .await
+            .unwrap()
+            .unwrap();
+        // Every handle observes the same end, and the node is fully released.
+        other.wait().await.unwrap();
+        node.stop().await.unwrap();
+        assert_eq!(next_event(&mut subscription).await, None);
+        match node.request(Request::Status).await.unwrap() {
+            Response::Error(error) => assert_eq!(
+                (error.code, error.outcome),
+                (ErrorCode::DaemonStopping, Outcome::Unknown)
+            ),
+            other => panic!("expected daemon_stopping, got {other:?}"),
+        }
+        assert!(node.subscribe().await.is_err());
+        drop(StateLock::acquire(&dir).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn served_local_ipc_reaches_the_same_node_and_can_stop_it() {
+        let dir = fresh_state();
+        let mut options = NodeOptions::new(&dir);
+        options.serve_local_ipc = true;
+        let node = start_offline(options).await.unwrap();
+
+        let ipc = crate::ipc::send_request(&dir, &Request::Status)
+            .await
+            .unwrap();
+        let in_process = node.request(Request::Status).await.unwrap();
+        match (ipc.response, in_process) {
+            (Response::Status(ipc), Response::Status(in_process)) => {
+                assert_eq!(ipc.peer, in_process.peer)
+            }
+            other => panic!("expected two status responses, got {other:?}"),
+        }
+
+        // A local client stopping the node ends it on its own.
+        let stopping = crate::ipc::send_request(&dir, &Request::Stop)
+            .await
+            .unwrap();
+        assert_eq!(stopping.response, Response::Stopping {});
+        tokio::time::timeout(DEADLINE, node.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_no_local_ipc(&dir).await;
+        drop(StateLock::acquire(&dir).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropping_every_handle_shuts_the_node_down() {
+        let dir = fresh_state();
+        let node = start_offline(NodeOptions::new(&dir)).await.unwrap();
+        let mut subscription = node.subscribe().await.unwrap();
+        drop(node.clone());
+        drop(node);
+        // The shutdown closes the event channel, then releases the state.
+        tokio::time::timeout(DEADLINE, async {
+            while subscription.next().await.is_some() {}
+            while StateLock::acquire(&dir).is_err() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_startup_ends_without_a_node_and_releases_the_state() {
+        let dir = fresh_state();
+        let mut options = NodeOptions::new(&dir);
+        options.serve_local_ipc = true;
+        // Already complete, so it wins over every startup step that waits.
+        let started = Node::start_with(options, async {}, |_| panic!("startup was cancelled"))
+            .await
+            .unwrap();
+        assert!(started.is_none());
+        assert_no_local_ipc(&dir).await;
+        drop(StateLock::acquire(&dir).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn invalid_limits_are_rejected_before_the_state_is_touched() {
+        let dir = std::env::temp_dir().join(format!(
+            "meshmsg-node-api-missing-{}",
+            rand::random::<u64>()
+        ));
+        let mut options = NodeOptions::new(&dir);
+        options.max_attachment_bytes = 0;
+        let error = Node::start(options).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "maximum attachment size must be greater than zero"
+        );
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn a_shared_loop_error_prints_like_the_original() {
+        let original = anyhow::anyhow!("bind daemon socket").context("start the node");
+        let expected = format!("{original:#}");
+        let shared = anyhow::Error::new(SharedError::new(original));
+        assert_eq!(format!("{shared:#}"), expected);
+        assert_eq!(shared.to_string(), "start the node");
+    }
+
+    #[test]
+    fn handles_and_their_futures_are_usable_from_any_task() {
+        fn handle<T: Clone + Send + Sync + 'static>() {}
+        fn spawnable<T: Send + 'static>(_: T) {}
+        handle::<Node>();
+        spawnable::<Option<Subscription>>(None);
+        spawnable(Node::start(NodeOptions::new("unused")));
+        // Type-checked only, never run.
+        let _ = |node: Node| {
+            spawnable(async move {
+                node.request(Request::Status).await?;
+                let _subscription = node.subscribe().await?;
+                node.wait().await?;
+                node.stop().await
+            })
+        };
+    }
+}

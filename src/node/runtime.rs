@@ -394,6 +394,22 @@ impl Started {
     }
 }
 
+/// Waits for the endpoint to come online. Tests that run without internet
+/// access skip the wait inside [`OFFLINE_STARTUP`], the way
+/// `Daemon::start_for_test` never waits for it.
+async fn endpoint_online(endpoint: &iroh::Endpoint) {
+    #[cfg(test)]
+    if OFFLINE_STARTUP.try_with(|_| ()).is_ok() {
+        return;
+    }
+    endpoint.online().await;
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static OFFLINE_STARTUP: ();
+}
+
 /// Daemon startup, up to the point where the node is reachable. Returns
 /// `Ok(None)` if `cancel` completes first, after closing any networking that
 /// was already started. `on_ready` runs once IPC (if served) is exposed.
@@ -430,7 +446,7 @@ pub(super) async fn start(
         }
     };
     let online = tokio::select! {
-        result = tokio::time::timeout(ENDPOINT_ONLINE_TIMEOUT, node.endpoint.online()) => result,
+        result = tokio::time::timeout(ENDPOINT_ONLINE_TIMEOUT, endpoint_online(&node.endpoint)) => result,
         _ = &mut cancel => {
             node.router.shutdown().await?;
             return Ok(None);
