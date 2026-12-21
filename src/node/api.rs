@@ -82,8 +82,23 @@ impl NodeOptions {
 ///
 /// Handles are cheap to clone and can be used from any tokio task. The node
 /// runs on its own task until [`Node::stop`] is called, a local IPC client
-/// stops it, its loop fails, or every handle has been dropped (which starts
-/// the same graceful shutdown as [`Node::stop`] without waiting for it).
+/// stops it, or its loop fails.
+///
+/// # Stopping and restarting
+///
+/// Call [`Node::stop`] and await it before starting a node on the same state
+/// directory again: it returns only once the shutdown has completed and the
+/// state lock and local IPC endpoint have been released.
+///
+/// Dropping every handle without calling `stop` also shuts the node down
+/// gracefully, the same way, but in the background with nothing waiting for
+/// it. Until that shutdown finishes, typically a second or two, the state
+/// lock is still held, so [`Node::start`] on the same directory fails with
+/// "state is in use by a running meshmsg daemon". Dropping is meant for
+/// abandoning a node, for example when the application exits; open
+/// [`Subscription`]s end when that shutdown closes the event stream. If the
+/// tokio runtime itself shuts down first, the shutdown may not complete,
+/// and the node's resources are then dropped without a graceful close.
 #[derive(Clone)]
 pub struct Node {
     shared: Arc<Shared>,
