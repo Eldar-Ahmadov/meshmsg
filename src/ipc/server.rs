@@ -2,7 +2,7 @@
 
 use super::SubscriptionStream;
 use crate::{
-    node::DaemonCommand,
+    node::{DaemonCommand, Subscription},
     presence::{self, Directory},
 };
 use anyhow::{Context, Result};
@@ -10,7 +10,7 @@ use meshmsg_protocol::{Request, RequestFrame};
 use std::{sync::Arc, time::Duration};
 use tokio::{
     io::AsyncWrite,
-    sync::{broadcast, mpsc, oneshot, Semaphore},
+    sync::{mpsc, oneshot, Semaphore},
 };
 
 /// At the maximum broadcast size, the shared subscriber ring retains at most
@@ -145,12 +145,38 @@ async fn send_command(
     Ok(response.await?)
 }
 
+/// Submits a request the daemon loop executes and waits for its response
+/// within the request's command deadline. A deadline or a stopping daemon
+/// becomes a typed error with an unknown outcome.
+///
+/// `request` must not be `Subscribe` or `Stop`, which the loop does not execute.
+pub(crate) async fn execute_request(
+    commands: &mpsc::Sender<DaemonCommand>,
+    request: Request,
+    timeouts: LocalIpcTimeouts,
+) -> meshmsg_protocol::Response {
+    let deadline = timeouts
+        .command_deadline(&request)
+        .expect("executable requests have a command deadline");
+    let operation_id = request.operation_id().copied();
+    let (reply, response) = oneshot::channel();
+    command_response(
+        send_command(
+            commands,
+            DaemonCommand::Execute { request, reply },
+            response,
+        ),
+        deadline,
+        operation_id,
+    )
+    .await
+}
+
 /// Per-client state prepared once the client owns a connection permit.
 pub(crate) struct LocalClientSession {
     pub(crate) commands: mpsc::Sender<DaemonCommand>,
-    pub(crate) events: broadcast::Receiver<meshmsg_protocol::Event>,
-    pub(crate) connected: meshmsg_protocol::Event,
-    pub(crate) startup_peers: Option<meshmsg_protocol::Event>,
+    /// Served if the client subscribes; otherwise dropped unread.
+    pub(crate) subscription: Subscription,
 }
 
 pub(crate) async fn handle_local_client<S>(
@@ -163,9 +189,7 @@ where
 {
     let LocalClientSession {
         commands,
-        mut events,
-        connected,
-        startup_peers,
+        mut subscription,
     } = session;
     let mut stream = meshmsg_protocol::FrameReader::new(stream);
     let frame = match tokio::time::timeout(
@@ -211,10 +235,10 @@ where
     let request = request_frame.request;
     match request {
         Request::Subscribe => {
-            write_local_event(&mut stream, request_id, connected, timeouts.response_write).await?;
-            if let Some(snapshot) = startup_peers {
-                write_local_event(&mut stream, request_id, snapshot, timeouts.response_write)
-                    .await?;
+            // The startup events are written before the client is watched for
+            // disconnects or stray data.
+            while let Some(event) = subscription.next_startup() {
+                write_local_event(&mut stream, request_id, event, timeouts.response_write).await?;
             }
             let mut read_closed = false;
             loop {
@@ -234,26 +258,15 @@ where
                             break;
                         }
                     }
-                    value = events.recv() => match value {
-                        Ok(value) => write_local_event(
+                    // A lagging subscriber is told with `Event::Lagged`.
+                    value = subscription.next() => match value {
+                        Some(value) => write_local_event(
                             &mut stream,
                             request_id,
                             value,
                             timeouts.response_write,
                         ).await?,
-                        Err(broadcast::error::RecvError::Lagged(count)) => {
-                            write_local_event(
-                                &mut stream,
-                                request_id,
-                                meshmsg_protocol::Event::Lagged {
-                                    source: meshmsg_protocol::EventSource::Local,
-                                    dropped: count,
-                                },
-                                timeouts.response_write,
-                            )
-                            .await?;
-                        }
-                        Err(broadcast::error::RecvError::Closed) => break,
+                        None => break,
                     }
                 }
             }
@@ -267,21 +280,7 @@ where
         | Request::OffersPrune { .. }
         | Request::Share { .. }
         | Request::Download { .. }) => {
-            let deadline = timeouts
-                .command_deadline(&request)
-                .expect("executable requests have a command deadline");
-            let operation_id = request.operation_id().copied();
-            let (reply, response) = oneshot::channel();
-            let value = command_response(
-                send_command(
-                    &commands,
-                    DaemonCommand::Execute { request, reply },
-                    response,
-                ),
-                deadline,
-                operation_id,
-            )
-            .await;
+            let value = execute_request(&commands, request, timeouts).await;
             write_local_response(
                 &mut stream,
                 Some(request_id),
@@ -461,9 +460,12 @@ mod tests {
         path::{Path, PathBuf},
         sync::atomic::Ordering,
     };
-    use tokio::io::{AsyncWrite, AsyncWriteExt};
     #[cfg(unix)]
     use tokio::net::UnixStream;
+    use tokio::{
+        io::{AsyncWrite, AsyncWriteExt},
+        sync::broadcast,
+    };
 
     fn connected_fixture() -> meshmsg_protocol::Event {
         meshmsg_protocol::Event::Connected(meshmsg_protocol::Connected {
@@ -480,9 +482,7 @@ mod tests {
     ) -> LocalClientSession {
         LocalClientSession {
             commands,
-            events,
-            connected: connected_fixture(),
-            startup_peers: None,
+            subscription: Subscription::new(connected_fixture(), None, events),
         }
     }
 
@@ -753,8 +753,12 @@ mod tests {
         let task = tokio::spawn(handle_local_client(
             server,
             LocalClientSession {
-                startup_peers: Some(startup.clone()),
-                ..session(commands, receiver)
+                commands,
+                subscription: Subscription::new(
+                    connected_fixture(),
+                    Some(startup.clone()),
+                    receiver,
+                ),
             },
             LocalIpcTimeouts::default(),
         ));
@@ -808,9 +812,11 @@ mod tests {
                     subscription_startup_events(connectivity, &directory, peer, None, 1)?;
                 Ok(LocalClientSession {
                     commands,
-                    events: events.subscribe(),
-                    connected,
-                    startup_peers: Some(startup_peers),
+                    subscription: Subscription::new(
+                        connected,
+                        Some(startup_peers),
+                        events.subscribe(),
+                    ),
                 })
             })
             .await

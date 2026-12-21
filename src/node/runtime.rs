@@ -4,6 +4,7 @@ use super::{
     common::{OPERATION_CACHE_CAPACITY, OPERATION_CACHE_TTL},
     operation_cache::OperationCache,
     supervisor::{BackgroundTasks, JoinedTask},
+    Subscription,
 };
 
 use crate::{
@@ -237,11 +238,9 @@ impl Daemon {
         }
     }
 
-    /// Per-client state for a newly admitted local connection.
-    fn client_session(
-        &mut self,
-        commands: mpsc::Sender<DaemonCommand>,
-    ) -> Result<LocalClientSession> {
+    /// A new subscriber's starting state: `Connected`, the peer snapshot it
+    /// is consistent with, and the live events published after it.
+    fn subscription(&mut self) -> Result<Subscription> {
         // Emit expiries before capturing the new subscriber's snapshot so
         // queued events are strictly later than that snapshot.
         self.expire_peers();
@@ -254,11 +253,21 @@ impl Daemon {
             self.alias_config.effective(),
             generated_at_ms,
         )?;
+        Ok(Subscription::new(
+            connected,
+            Some(startup_peers),
+            self.event_tx.subscribe(),
+        ))
+    }
+
+    /// Per-client state for a newly admitted local connection.
+    fn client_session(
+        &mut self,
+        commands: mpsc::Sender<DaemonCommand>,
+    ) -> Result<LocalClientSession> {
         Ok(LocalClientSession {
             commands,
-            events: self.event_tx.subscribe(),
-            connected,
-            startup_peers: Some(startup_peers),
+            subscription: self.subscription()?,
         })
     }
 

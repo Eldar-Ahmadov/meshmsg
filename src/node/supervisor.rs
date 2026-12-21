@@ -324,9 +324,7 @@ mod tests {
             server,
             LocalClientSession {
                 commands,
-                events: receiver,
-                connected: connected_fixture(),
-                startup_peers: None,
+                subscription: crate::node::Subscription::new(connected_fixture(), None, receiver),
             },
             LocalIpcTimeouts::default(),
         ));
