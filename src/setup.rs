@@ -994,6 +994,9 @@ mod tests {
                 (None, Some("renamed"))
             );
             assert_eq!(alias(&dir).unwrap(), reset);
+            // That name was only for that call.
+            let again = reset_alias_to_hostname(&dir).unwrap();
+            assert_eq!(again.hostname.as_deref(), Some("test-host"));
             fs::remove_dir_all(dir).unwrap();
             fs::remove_dir_all(second).unwrap();
         });

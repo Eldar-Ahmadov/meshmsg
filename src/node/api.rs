@@ -595,6 +595,8 @@ mod tests {
             format!("{locked:#}"),
             "state is in use by a running meshmsg daemon"
         );
+        let reported = locked.context("start the embedded node");
+        assert_eq!(StartFailure::of(&reported), Some(StartFailure::StateInUse));
         drop(lock);
 
         // State that lost a part is neither: only its text says what is wrong.

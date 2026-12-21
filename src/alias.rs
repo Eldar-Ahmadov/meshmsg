@@ -273,6 +273,30 @@ mod tests {
         std::env::temp_dir().join(format!("meshmsg-alias-test-{}", rand::random::<u64>()))
     }
 
+    /// What the machine's own hostname gives, whether or not it is usable.
+    fn machine_hostname() -> std::result::Result<ValidAlias, String> {
+        ValidAlias::from_hostname().map_err(|error| format!("{error:#}"))
+    }
+
+    #[test]
+    fn a_stand_in_hostname_lasts_exactly_as_long_as_its_call() {
+        let stand_in = |hostname: &str| Ok(ValidAlias(hostname.to_owned()));
+        let before = machine_hostname();
+        let returned = with_hostname("stand-in-outer", || {
+            assert_eq!(machine_hostname(), stand_in("stand-in-outer"));
+            with_hostname("stand-in-inner", || {
+                assert_eq!(machine_hostname(), stand_in("stand-in-inner"));
+            });
+            // The inner call gave back the outer one's hostname, not the
+            // machine's and not its own.
+            assert_eq!(machine_hostname(), stand_in("stand-in-outer"));
+            "returned"
+        });
+        assert_eq!(returned, "returned");
+        assert_eq!(machine_hostname(), before);
+        assert_ne!(before, stand_in("stand-in-outer"));
+    }
+
     #[test]
     fn validation_is_bounded_canonical_and_hostname_safe() {
         for valid in ["a", "node-1", "abc123"] {
