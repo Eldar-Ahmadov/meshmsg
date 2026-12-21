@@ -16,17 +16,16 @@ use super::{
 };
 use crate::ipc::server::{execute_request, LocalIpcTimeouts};
 use anyhow::Result;
+use futures_util::FutureExt;
 use meshmsg_protocol::{PeerId, Request, RequestFrame, RequestId, Response};
 use std::{
     any::Any,
     future::Future,
+    panic::AssertUnwindSafe,
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex},
 };
-use tokio::{
-    sync::{mpsc, oneshot, watch},
-    task::JoinHandle,
-};
+use tokio::sync::{mpsc, oneshot, watch};
 
 /// How to start a [`Node`].
 ///
@@ -95,13 +94,17 @@ struct Shared {
     /// Observed by the daemon loop like a shutdown signal. Dropping the last
     /// handle drops this sender, which the loop also treats as a stop.
     stop: watch::Sender<bool>,
-    /// The loop task until its first waiter has joined it.
-    task: tokio::sync::Mutex<Option<JoinHandle<Result<()>>>>,
-    /// The loop's final result, shared by every waiter.
-    outcome: OnceLock<std::result::Result<(), SharedError>>,
-    /// A panic of the loop task, kept so `meshmsg daemon` can resume it.
-    panic: Mutex<Option<Box<dyn Any + Send>>>,
+    /// The loop's final result, published once by the node task after the
+    /// loop has returned and released everything it owned. Every waiter
+    /// watches its own clone, so no waiter depends on another being polled.
+    outcome: watch::Receiver<Option<Outcome>>,
+    /// A panic of the loop, stored before the outcome is published so that
+    /// `meshmsg daemon` can resume it.
+    panic: Arc<PanicSlot>,
 }
+
+type Outcome = std::result::Result<(), SharedError>;
+type PanicSlot = Mutex<Option<Box<dyn Any + Send>>>;
 
 impl std::fmt::Debug for Node {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -136,14 +139,33 @@ impl Node {
         };
         let commands = started.commands();
         let (stop, stop_rx) = watch::channel(false);
-        let task = tokio::spawn(runtime::run(started, stop_rx));
+        let (publish, outcome) = watch::channel(None);
+        let panic = Arc::new(PanicSlot::new(None));
+        let panic_slot = panic.clone();
+        // The task is detached: its outcome reaches waiters through `publish`.
+        // If the runtime drops it unfinished, `publish` closes unset.
+        tokio::spawn(async move {
+            let finished = AssertUnwindSafe(runtime::run(started, stop_rx))
+                .catch_unwind()
+                .await;
+            let outcome = match finished {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(error)) => Err(SharedError::new(error)),
+                Err(panic) => {
+                    *panic_slot.lock().expect("panic slot") = Some(panic);
+                    Err(SharedError::new(anyhow::anyhow!(
+                        "meshmsg node task panicked"
+                    )))
+                }
+            };
+            publish.send_replace(Some(outcome));
+        });
         Ok(Some(Node {
             shared: Arc::new(Shared {
                 commands,
                 stop,
-                task: tokio::sync::Mutex::new(Some(task)),
-                outcome: OnceLock::new(),
-                panic: Mutex::new(None),
+                outcome,
+                panic,
             }),
         }))
     }
@@ -198,13 +220,17 @@ impl Node {
 
     /// Waits until the node has ended, by [`Node::stop`], a local IPC client,
     /// or a failure of its loop, and returns its final result. Any number of
-    /// handles can wait; each gets the same result.
+    /// handles and calls can wait concurrently, each gets the same result,
+    /// and dropping or never re-polling one does not delay the others.
     pub async fn wait(&self) -> Result<()> {
-        self.shared
-            .ended()
-            .await
-            .clone()
-            .map_err(anyhow::Error::new)
+        let mut outcome = self.shared.outcome.clone();
+        let outcome = match outcome.wait_for(Option::is_some).await {
+            Ok(published) => published.clone().expect("waited for a published outcome"),
+            Err(_) => Err(SharedError::new(anyhow::anyhow!(
+                "meshmsg node task was cancelled"
+            ))),
+        };
+        outcome.map_err(anyhow::Error::new)
     }
 
     /// Resumes a panic of the node task on the caller, as `meshmsg daemon`
@@ -214,36 +240,6 @@ impl Node {
         if let Some(panic) = panic {
             std::panic::resume_unwind(panic);
         }
-    }
-}
-
-impl Shared {
-    /// Cancel-safe: a waiter dropped while joining leaves the task for the next.
-    async fn ended(&self) -> &std::result::Result<(), SharedError> {
-        if let Some(outcome) = self.outcome.get() {
-            return outcome;
-        }
-        let mut task = self.task.lock().await;
-        if let Some(handle) = task.as_mut() {
-            let outcome = match handle.await {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(error)) => Err(SharedError::new(error)),
-                Err(error) if error.is_panic() => {
-                    *self.panic.lock().expect("panic slot") = Some(error.into_panic());
-                    Err(SharedError::new(anyhow::anyhow!(
-                        "meshmsg node task panicked"
-                    )))
-                }
-                Err(_) => Err(SharedError::new(anyhow::anyhow!(
-                    "meshmsg node task was cancelled"
-                ))),
-            };
-            let _ = self.outcome.set(outcome);
-            *task = None;
-        }
-        self.outcome
-            .get()
-            .expect("the outcome is recorded when the task is joined")
     }
 }
 
@@ -408,6 +404,31 @@ mod tests {
         }
         assert!(node.subscribe().await.is_err());
         drop(StateLock::acquire(&dir).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_waiter_that_is_never_polled_again_does_not_block_stop_or_other_waiters() {
+        use futures_util::FutureExt;
+
+        let dir = fresh_state();
+        let node = start_offline(NodeOptions::new(&dir)).await.unwrap();
+        // A GUI keeps `wait()` pinned in a `select!` and stops from another
+        // branch, so this waiter has been polled once and then sits idle.
+        let mut idle = Box::pin(node.wait());
+        assert!((&mut idle).now_or_never().is_none());
+
+        let stopper = node.clone();
+        tokio::time::timeout(Duration::from_secs(10), stopper.stop())
+            .await
+            .expect("stop() completes while another waiter is idle")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), node.clone().wait())
+            .await
+            .expect("a later waiter completes while another waiter is idle")
+            .unwrap();
+        // The idle waiter lost nothing and sees the same result.
+        idle.await.unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 
