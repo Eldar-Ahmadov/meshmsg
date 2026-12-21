@@ -287,7 +287,7 @@ impl State {
     /// Test helper for committing state without alias metadata.
     #[cfg(test)]
     pub fn save_new(&self, dir: &Path, force: bool) -> Result<PublicKey> {
-        self.save_new_inner(dir, force, None)
+        self.save_new_inner(dir, force, None, |_| Ok(()))
     }
 
     /// Commit identity/state and its separately stored alias selection under
@@ -300,7 +300,22 @@ impl State {
         force: bool,
         alias: &mut AliasConfig,
     ) -> Result<PublicKey> {
-        self.save_new_inner(dir, force, Some(alias))
+        self.save_new_inner(dir, force, Some(alias), |_| Ok(()))
+    }
+
+    /// [`Self::save_new_with_alias`], where a forced replacement first shows
+    /// `check_replaced` the public key that the committed state binds, under
+    /// the state lock and before anything is written. An error from it
+    /// refuses the replacement. State without a readable identity binding
+    /// is replaced unchecked: there is no identity to judge it by.
+    pub fn save_replacing_with_alias(
+        &self,
+        dir: &Path,
+        force: bool,
+        alias: &mut AliasConfig,
+        check_replaced: impl FnOnce(PublicKey) -> Result<()>,
+    ) -> Result<PublicKey> {
+        self.save_new_inner(dir, force, Some(alias), check_replaced)
     }
 
     fn save_new_inner(
@@ -308,8 +323,14 @@ impl State {
         dir: &Path,
         force: bool,
         alias: Option<&mut AliasConfig>,
+        check_replaced: impl FnOnce(PublicKey) -> Result<()>,
     ) -> Result<PublicKey> {
         let lock = StateLock::acquire(dir)?;
+        if force {
+            if let Some(replaced) = committed_identity(dir) {
+                check_replaced(replaced)?;
+            }
+        }
         let secret = SecretKey::generate();
         let generation = new_generation();
         write_generation(dir, &generation, &secret)?;
@@ -342,6 +363,12 @@ impl State {
         atomic_write(dir, CONFIG_NAME, &serde_json::to_vec_pretty(self)?, 0o600)
             .context("write config.json")
     }
+}
+
+/// The public key that the committed config.json in `dir` binds, if it can
+/// be read. The key file itself is not needed for that.
+fn committed_identity(dir: &Path) -> Option<PublicKey> {
+    State::load(dir).ok()?.identity?.public_key.parse().ok()
 }
 
 fn decode_state(bytes: &[u8]) -> Result<State> {
