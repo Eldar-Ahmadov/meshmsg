@@ -23,7 +23,10 @@
 
 use crate::{
     alias::{AliasConfig, ValidAlias},
-    config::{is_not_initialized, state_dir_exists, State, StateAlreadyExists, StateInUse},
+    config::{
+        is_not_initialized, state_dir_exists, ReplacedIdentity, State, StateAlreadyExists,
+        StateInUse,
+    },
     ids::peer_id,
     invite::{configured_details, Invite},
     persistent::{PersistentError, PersistentErrorKind},
@@ -347,7 +350,9 @@ pub enum SetupErrorKind {
     /// node's own invite does when it is the topic's only bootstrap peer.
     /// Joining would replace that identity with a new one and leave the
     /// node no peer to connect to. Nothing was changed. The node does not
-    /// need to join its own topic again: starting it is enough.
+    /// need to join its own topic again: starting it is enough, as long as
+    /// its identity's secret key file is intact, which the error's text
+    /// says.
     OwnInvite,
     /// The alias given to [`set_alias`] is not a valid alias: 1 to 63 ASCII
     /// letters, digits and hyphens, starting and ending with a letter or
@@ -485,12 +490,16 @@ pub fn join(options: JoinOptions) -> Result<StateSummary, SetupError> {
     // identity is judged, under the state lock and before anything is written.
     let identity = state
         .save_replacing_with_alias(&state_dir, force, &mut alias, |replaced| {
+            let ReplacedIdentity {
+                public_key,
+                key_usable,
+            } = replaced;
             if invite
                 .bootstrap_peers
                 .iter()
-                .all(|peer| peer.id == replaced)
+                .all(|peer| peer.id == public_key)
             {
-                return Err(OwnInvite.into());
+                return Err(OwnInvite { key_usable }.into());
             }
             Ok(())
         })
@@ -501,7 +510,11 @@ pub fn join(options: JoinOptions) -> Result<StateSummary, SetupError> {
 /// The invite given to a forced [`join`] lists only the identity it would
 /// replace.
 #[derive(Debug)]
-struct OwnInvite;
+struct OwnInvite {
+    /// Whether that identity's secret key file is there and matches, so that
+    /// the node can simply be started.
+    key_usable: bool,
+}
 
 impl fmt::Display for OwnInvite {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -509,9 +522,22 @@ impl fmt::Display for OwnInvite {
             f,
             "the invite only lists this node's own current identity as a bootstrap peer; \
              joining would replace that identity and leave no peer to connect to. \
-             Nothing was changed: run `meshmsg daemon` instead, as an existing node \
-             does not need to re-join its own topic"
-        )
+             Nothing was changed: "
+        )?;
+        if self.key_usable {
+            write!(
+                f,
+                "run `meshmsg daemon` instead, as an existing node does not need to \
+                 re-join its own topic"
+            )
+        } else {
+            write!(
+                f,
+                "that identity's secret key file is missing or does not match config.json \
+                 (`meshmsg doctor` says which), so restore it from a backup to start this \
+                 node again, or join with an invite that lists another peer"
+            )
+        }
     }
 }
 
@@ -912,7 +938,35 @@ mod tests {
             assert_eq!(fs::read_dir(&dir).unwrap().count(), entries);
             assert_eq!(ready(&dir), found);
         }
+        // With its key file gone the node cannot simply be started, and the
+        // refusal says what to do instead.
+        let (key_name, key) = files
+            .iter()
+            .find(|(name, _)| name.ends_with(".key"))
+            .cloned()
+            .unwrap();
+        fs::remove_file(dir.join(&key_name)).unwrap();
+        let mut rejoin = join_options(&dir, &own.token);
+        rejoin.force = true;
+        let refused = join(rejoin).unwrap_err();
+        assert_eq!(refused.kind(), SetupErrorKind::OwnInvite, "{refused:#}");
+        let text = format!("{refused:#}");
+        assert!(
+            text.contains("secret key file is missing or does not match")
+                && text.contains("restore it from a backup")
+                && !text.contains("run `meshmsg daemon`"),
+            "{text}"
+        );
+        let names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), entries - 1, "{names:?}");
+        fs::write(dir.join(&key_name), key).unwrap();
+        assert_eq!(state_files(&dir), files);
+
         // Without `force` the refusal is the one it has always been.
+        // (It has always left the identity generation it made behind.)
         let unforced = join(join_options(&dir, &own.token)).unwrap_err();
         assert_eq!(unforced.kind(), SetupErrorKind::AlreadyInitialized);
 

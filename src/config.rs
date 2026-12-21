@@ -304,7 +304,7 @@ impl State {
     }
 
     /// [`Self::save_new_with_alias`], where a forced replacement first shows
-    /// `check_replaced` the public key that the committed state binds, under
+    /// `check_replaced` the identity that the committed state binds, under
     /// the state lock and before anything is written. An error from it
     /// refuses the replacement. State without a readable identity binding
     /// is replaced unchecked: there is no identity to judge it by.
@@ -313,7 +313,7 @@ impl State {
         dir: &Path,
         force: bool,
         alias: &mut AliasConfig,
-        check_replaced: impl FnOnce(PublicKey) -> Result<()>,
+        check_replaced: impl FnOnce(ReplacedIdentity) -> Result<()>,
     ) -> Result<PublicKey> {
         self.save_new_inner(dir, force, Some(alias), check_replaced)
     }
@@ -323,7 +323,7 @@ impl State {
         dir: &Path,
         force: bool,
         alias: Option<&mut AliasConfig>,
-        check_replaced: impl FnOnce(PublicKey) -> Result<()>,
+        check_replaced: impl FnOnce(ReplacedIdentity) -> Result<()>,
     ) -> Result<PublicKey> {
         let lock = StateLock::acquire(dir)?;
         if force {
@@ -365,10 +365,24 @@ impl State {
     }
 }
 
-/// The public key that the committed config.json in `dir` binds, if it can
-/// be read. The key file itself is not needed for that.
-fn committed_identity(dir: &Path) -> Option<PublicKey> {
-    State::load(dir).ok()?.identity?.public_key.parse().ok()
+/// The identity a forced replacement would abandon.
+pub struct ReplacedIdentity {
+    /// The public key that config.json binds.
+    pub public_key: PublicKey,
+    /// Whether the secret key file it selects is there and holds that key,
+    /// so that a node could start as this identity.
+    pub key_usable: bool,
+}
+
+/// The identity that the committed config.json in `dir` binds, if it can be
+/// read. The key file itself is not needed for that.
+fn committed_identity(dir: &Path) -> Option<ReplacedIdentity> {
+    let state = State::load(dir).ok()?;
+    let public_key = state.identity.as_ref()?.public_key.parse().ok()?;
+    Some(ReplacedIdentity {
+        public_key,
+        key_usable: state.load_identity(dir).is_ok(),
+    })
 }
 
 fn decode_state(bytes: &[u8]) -> Result<State> {
