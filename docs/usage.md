@@ -79,6 +79,10 @@ meshmsg invite
 
 Every peer can export its stored invite. Advertising changes only that peer's stored invite; it does not create a leader or relay. Invites contain at most 16 bootstrap peers. Adding a new identity to a full list fails without mutation, while an existing identity can refresh its endpoint at capacity.
 
+An advertising peer rewrites its own stored invite with its current address each time its daemon starts. Invites already handed out stay valid: peers reach a bootstrap peer by its public key through the relay and address lookup, not only at the address the invite recorded. A restarted bootstrap peer needs no action from the peers it served; they dial it again once they have not received its presence for 65 seconds, which in practice reconnects it about a minute after it restarts.
+
+To bring an existing node back, run `meshmsg daemon`; it does not need to join its own topic again. `join --force` with an invite that lists only this node's current identity is refused without changes, because the new identity would have no peer to connect to.
+
 ## Node aliases
 
 By default, `init` and `join` capture the first label of the current OS hostname, normalize it to lowercase, persist it, and enable it as the advertised alias. Changing the OS hostname later has no effect. **This discloses the captured hostname to other topic participants**, along with signed endpoint-presence metadata. Opt out at creation time when that disclosure is inappropriate:

@@ -62,7 +62,7 @@ The foreground daemon:
 - serves persistent attachments on the same endpoint and router as Gossip;
 - tracks local client tasks and attachment tasks, closes admission, drains clients briefly, and then aborts remaining work at shutdown;
 - reports local and Gossip receiver lag;
-- retries bootstrap peers after connectivity loss;
+- retries bootstrap peers after connectivity loss, and re-dials a bootstrap peer whose signed presence it has not received for 65 seconds (at most every 30 seconds per peer, including peers that are gone for good), so that a restarted bootstrap peer gets its peers back;
 - suppresses incoming message bodies in unattended logs;
 - shuts down on `meshmsg stop`, Ctrl-C, SIGINT, or SIGTERM.
 
