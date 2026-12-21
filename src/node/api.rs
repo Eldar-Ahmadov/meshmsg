@@ -391,7 +391,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        // Every handle observes the same end, and the node is fully released.
+        // `stop()` returns only once shutdown has completed: the state is
+        // free for a new node at once, without waiting on anything else.
+        drop(StateLock::acquire(&dir).expect("stop() released the state lock"));
+        // Every handle observes the same end.
         other.wait().await.unwrap();
         node.stop().await.unwrap();
         assert_eq!(next_event(&mut subscription).await, None);
@@ -423,6 +426,7 @@ mod tests {
             .await
             .expect("stop() completes while another waiter is idle")
             .unwrap();
+        drop(StateLock::acquire(&dir).expect("stop() released the state lock"));
         tokio::time::timeout(Duration::from_secs(10), node.clone().wait())
             .await
             .expect("a later waiter completes while another waiter is idle")
