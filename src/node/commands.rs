@@ -22,6 +22,11 @@ pub(crate) enum DaemonCommand {
         request: Request,
         reply: oneshot::Sender<Response>,
     },
+    /// An in-process subscription (`Node::subscribe`). Its starting state is
+    /// built by the loop, which owns the directory it snapshots.
+    Subscribe {
+        reply: oneshot::Sender<super::Subscription>,
+    },
     Stop,
 }
 

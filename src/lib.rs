@@ -1,3 +1,12 @@
+//! meshmsg: small peer-to-peer messaging and file sharing built on iroh.
+//!
+//! Besides the `meshmsg` command line ([`entry`]), the library exposes the
+//! node itself for applications that embed it in-process: start a [`Node`]
+//! on an initialized state directory with [`NodeOptions`], send it
+//! [`protocol::Request`]s, and read its [`protocol::Event`]s from a
+//! [`Subscription`]. The request, response and event types are the local
+//! IPC protocol's, re-exported as [`protocol`].
+
 mod agent_skill;
 mod alias;
 mod attachment;
@@ -6,6 +15,7 @@ mod client_commands;
 mod clock;
 mod config;
 mod contracts;
+mod daemon;
 mod direct;
 mod direct_replay;
 mod gossip;
@@ -18,6 +28,9 @@ mod node;
 mod output;
 mod persistent;
 mod presence;
+
+pub use meshmsg_protocol as protocol;
+pub use node::{Node, NodeOptions, Subscription};
 
 use alias::AliasConfig;
 use anyhow::{Context, Result};
@@ -152,7 +165,7 @@ async fn run(cli: Cli) -> Result<()> {
                 println!("alias disabled");
             }
         }
-        Command::Daemon { options } => node::run_daemon(&dir, options).await?,
+        Command::Daemon { options } => daemon::run_daemon(&dir, options).await?,
         Command::Invite => {
             let (state, secret) = State::load_for_doctor(&dir)?;
             let invite = state.validate()?;

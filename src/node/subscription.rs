@@ -1,4 +1,5 @@
-//! The event stream a local subscriber reads.
+//! The event stream a subscriber reads, shared by local IPC subscriptions
+//! and in-process `Node::subscribe` callers.
 
 use meshmsg_protocol::{Event, EventSource};
 use std::collections::VecDeque;
@@ -9,7 +10,8 @@ use tokio::sync::broadcast;
 /// Yields `Connected`, then `PeersSnapshot`, then every event published
 /// after that snapshot was taken. A subscriber that falls too far behind
 /// receives `Event::Lagged` with `EventSource::Local` and the number of
-/// events it missed, then continues with the oldest retained event.
+/// events it missed, then continues with the oldest retained event. Local IPC
+/// subscriptions are served from this same type.
 pub struct Subscription {
     startup: VecDeque<Event>,
     events: broadcast::Receiver<Event>,

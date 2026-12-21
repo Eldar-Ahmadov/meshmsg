@@ -1,5 +1,6 @@
 use super::{
-    bootstrap::{start, RunningNode},
+    api::NodeOptions,
+    bootstrap::{start as start_networking, RunningNode},
     commands::DaemonCommand,
     common::{OPERATION_CACHE_CAPACITY, OPERATION_CACHE_TTL},
     operation_cache::OperationCache,
@@ -13,7 +14,6 @@ use crate::{
         protocol::{offer_event as attachment_offer_event, validate_offer_binding},
         runtime::*,
     },
-    cli::DaemonOptions,
     clock::unix_timestamp_ms,
     config::{State, StateLock},
     direct,
@@ -26,6 +26,7 @@ use crate::{
             subscription_startup_events, LocalClientSession, Server as IpcServer,
             EVENT_CAPACITY as IPC_EVENT_CAPACITY,
         },
+        LocalEndpointGuard, LocalListener,
     },
     presence::{self, Directory, PresenceSourceLimiter},
 };
@@ -33,11 +34,12 @@ use anyhow::{Context, Result};
 use futures_util::TryStreamExt;
 use iroh_gossip::{Event, TopicId};
 use std::{
+    future::Future,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
-use tokio::sync::{broadcast, mpsc, Semaphore};
+use tokio::sync::{broadcast, mpsc, watch, Semaphore};
 
 const NEIGHBOR_PRESENCE_ANNOUNCE_TIMEOUT: Duration = Duration::from_secs(10);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(45);
@@ -54,33 +56,6 @@ const PRESENCE_STALE_AFTER: Duration = Duration::from_secs(90);
 const PRESENCE_REPAIR_INTERVAL: Duration = Duration::from_secs(90);
 const ATTACHMENT_RETENTION_CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const ATTACHMENT_SPACE_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
-fn shutdown_signals() -> Result<mpsc::Receiver<()>> {
-    let (sender, receiver) = mpsc::channel(1);
-    #[cfg(unix)]
-    {
-        let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .context("install SIGTERM handler")?;
-        let mut interrupt =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-                .context("install SIGINT handler")?;
-        tokio::spawn(async move {
-            tokio::select! {
-                _ = terminate.recv() => {}
-                _ = interrupt.recv() => {}
-            }
-            let _ = sender.send(()).await;
-        });
-    }
-    #[cfg(windows)]
-    tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            let _ = sender.send(()).await;
-        }
-    });
-    Ok(receiver)
-}
-
 /// Tracks liveness of the presence gossip swarm independently of its own
 /// neighbor bookkeeping, which can report stale neighbors indefinitely after
 /// suspend/resume or network changes while the broadcast swarm recovers.
@@ -170,7 +145,7 @@ impl Daemon {
         state: State,
         alias_config: AliasConfig,
         invite: Option<&Invite>,
-        options: DaemonOptions,
+        options: &NodeOptions,
     ) -> Result<Self> {
         let topic = state.topic_id();
         let (has_invite, bootstrap_peer_count, self_advertised) =
@@ -240,7 +215,7 @@ impl Daemon {
 
     /// A new subscriber's starting state: `Connected`, the peer snapshot it
     /// is consistent with, and the live events published after it.
-    fn subscription(&mut self) -> Result<Subscription> {
+    pub(super) fn subscription(&mut self) -> Result<Subscription> {
         // Emit expiries before capturing the new subscriber's snapshot so
         // queued events are strictly later than that snapshot.
         self.expire_peers();
@@ -403,17 +378,33 @@ impl Daemon {
     }
 }
 
-pub(crate) async fn run_daemon(dir: &Path, options: DaemonOptions) -> Result<()> {
-    anyhow::ensure!(
-        options.max_attachment_bytes > 0,
-        "maximum attachment size must be greater than zero"
-    );
-    anyhow::ensure!(
-        options.max_attachment_storage_bytes > 0,
-        "maximum attachment storage must be greater than zero"
-    );
-    // Install service-manager/console signal handling before startup becomes visible.
-    let mut shutdown = shutdown_signals()?;
+/// What the daemon loop owns once startup has completed.
+pub(super) struct Started {
+    state_lock: StateLock,
+    daemon: Daemon,
+    /// Present when the node serves the local IPC endpoint.
+    local_ipc: Option<(LocalListener, LocalEndpointGuard)>,
+    command_tx: mpsc::Sender<DaemonCommand>,
+    command_rx: mpsc::Receiver<DaemonCommand>,
+}
+
+impl Started {
+    pub(super) fn commands(&self) -> mpsc::Sender<DaemonCommand> {
+        self.command_tx.clone()
+    }
+}
+
+/// Daemon startup, up to the point where the node is reachable. Returns
+/// `Ok(None)` if `cancel` completes first, after closing any networking that
+/// was already started. `on_ready` runs once IPC (if served) is exposed.
+pub(super) async fn start(
+    options: &NodeOptions,
+    cancel: impl Future,
+    on_ready: impl FnOnce(meshmsg_protocol::PeerId),
+) -> Result<Option<Started>> {
+    options.validate()?;
+    let dir = options.state_dir.as_path();
+    tokio::pin!(cancel);
     // Claim local ownership before reading the identity, starting networking, or mutating state.
     let state_lock = StateLock::acquire(dir)?;
     // Loading under the lock validates the state for this identity and yields
@@ -422,8 +413,8 @@ pub(crate) async fn run_daemon(dir: &Path, options: DaemonOptions) -> Result<()>
     let topic = state.topic_id();
     let alias_config = AliasConfig::load_for_identity(dir, secret.public())?;
     let startup = tokio::select! {
-        result = tokio::time::timeout(STARTUP_TIMEOUT, start(topic, invite.as_ref(), secret, dir)) => result,
-        _ = shutdown.recv() => return Ok(()),
+        result = tokio::time::timeout(STARTUP_TIMEOUT, start_networking(topic, invite.as_ref(), secret, dir)) => result,
+        _ = &mut cancel => return Ok(None),
     };
     let node = match startup {
         Ok(Ok(node)) => node,
@@ -440,9 +431,9 @@ pub(crate) async fn run_daemon(dir: &Path, options: DaemonOptions) -> Result<()>
     };
     let online = tokio::select! {
         result = tokio::time::timeout(ENDPOINT_ONLINE_TIMEOUT, node.endpoint.online()) => result,
-        _ = shutdown.recv() => {
+        _ = &mut cancel => {
             node.router.shutdown().await?;
-            return Ok(());
+            return Ok(None);
         }
     };
     if online.is_err() {
@@ -463,13 +454,38 @@ pub(crate) async fn run_daemon(dir: &Path, options: DaemonOptions) -> Result<()>
         state.save(dir, &state_lock)?;
     }
 
-    let mut daemon = Daemon::new(dir, node, state, alias_config, invite.as_ref(), options).await?;
+    let daemon = Daemon::new(dir, node, state, alias_config, invite.as_ref(), options).await?;
     // Expose IPC only after networking is ready, so clients never connect to a
     // socket whose daemon is still blocked during bootstrap.
-    let (mut listener, _endpoint_guard) = bind_local_endpoint(dir, &state_lock).await?;
-    eprintln!("daemon running as {}", daemon.peer);
+    let local_ipc = if options.serve_local_ipc {
+        Some(bind_local_endpoint(dir, &state_lock).await?)
+    } else {
+        None
+    };
+    on_ready(daemon.peer);
 
-    let (command_tx, mut command_rx) = mpsc::channel(32);
+    let (command_tx, command_rx) = mpsc::channel(32);
+    Ok(Some(Started {
+        state_lock,
+        daemon,
+        local_ipc,
+        command_tx,
+        command_rx,
+    }))
+}
+
+/// Runs the daemon loop until it is stopped, then shuts down. A change of
+/// `stop`, or its sender being dropped, stops it like a shutdown signal.
+pub(super) async fn run(started: Started, mut stop: watch::Receiver<bool>) -> Result<()> {
+    // Bind everything as locals in startup order so that an early error
+    // return drops them in the same order as when this was one function:
+    // the endpoint guard before the daemon, and the state lock last.
+    let _state_lock = started.state_lock;
+    let mut daemon = started.daemon;
+    let (mut listener, _endpoint_guard) = started.local_ipc.unzip();
+    let command_tx = started.command_tx;
+    let mut command_rx = started.command_rx;
+
     let mut ipc_server = IpcServer::new();
     let mut presence = tokio::time::interval(presence::ANNOUNCE_INTERVAL);
     presence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -487,7 +503,13 @@ pub(crate) async fn run_daemon(dir: &Path, options: DaemonOptions) -> Result<()>
 
     loop {
         tokio::select! {
-            accepted = listener.accept() => {
+            // Without a local IPC endpoint this branch never completes.
+            accepted = async {
+                match listener.as_mut() {
+                    Some(listener) => listener.accept().await,
+                    None => std::future::pending().await,
+                }
+            } => {
                 let stream = accepted?;
                 // Admission is the first operation after the platform listener's
                 // accept/authentication. The session state—cleanup, time lookup,
@@ -500,6 +522,11 @@ pub(crate) async fn run_daemon(dir: &Path, options: DaemonOptions) -> Result<()>
             command = command_rx.recv() => match command {
                 Some(DaemonCommand::Execute { request, reply }) => {
                     daemon.execute(request, reply).await?;
+                }
+                // An in-process subscriber gets the same starting state as an
+                // admitted IPC client, and a failure to build it is as fatal.
+                Some(DaemonCommand::Subscribe { reply }) => {
+                    let _ = reply.send(daemon.subscription()?);
                 }
                 Some(DaemonCommand::Stop) | None => break,
             },
@@ -532,7 +559,7 @@ pub(crate) async fn run_daemon(dir: &Path, options: DaemonOptions) -> Result<()>
                     daemon.complete_task(joined);
                 }
             },
-            _ = shutdown.recv() => break,
+            _ = stop.changed() => break,
         }
     }
 
@@ -572,14 +599,15 @@ impl Daemon {
             .unwrap();
         let (state, secret) = State::load_for_doctor(&dir).unwrap();
         let alias_config = AliasConfig::load_for_identity(&dir, secret.public()).unwrap();
-        let node = start(state.topic_id(), None, secret, &dir).await.unwrap();
-        let options = DaemonOptions {
-            max_attachment_bytes: 1024,
-            max_attachment_storage_bytes: 1024,
-            min_attachment_free_bytes: 0,
-            attachment_retention_secs: 0,
-        };
-        Self::new(&dir, node, state, alias_config, None, options)
+        let node = start_networking(state.topic_id(), None, secret, &dir)
+            .await
+            .unwrap();
+        let mut options = NodeOptions::new(&dir);
+        options.max_attachment_bytes = 1024;
+        options.max_attachment_storage_bytes = 1024;
+        options.min_attachment_free_bytes = 0;
+        options.attachment_retention_secs = 0;
+        Self::new(&dir, node, state, alias_config, None, &options)
             .await
             .unwrap()
     }

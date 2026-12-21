@@ -147,7 +147,8 @@ async fn send_command(
 
 /// Submits a request the daemon loop executes and waits for its response
 /// within the request's command deadline. A deadline or a stopping daemon
-/// becomes a typed error with an unknown outcome.
+/// becomes a typed error with an unknown outcome. Local IPC sessions and
+/// in-process `Node::request` callers share this.
 ///
 /// `request` must not be `Subscribe` or `Stop`, which the loop does not execute.
 pub(crate) async fn execute_request(

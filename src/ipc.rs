@@ -7,10 +7,9 @@ use anyhow::{Context, Result};
 use meshmsg_protocol::{Request, RequestFrame, RequestId};
 use std::path::Path;
 use tokio::io::{AsyncRead, AsyncWrite};
-#[cfg(test)]
-pub(crate) use transport::LocalListener;
 pub(crate) use transport::{
-    bind_local_endpoint, connect_daemon, LocalClientStream, SubscriptionStream,
+    bind_local_endpoint, connect_daemon, LocalClientStream, LocalEndpointGuard, LocalListener,
+    SubscriptionStream,
 };
 
 // The shared protocol crate owns the local framing bounds.
