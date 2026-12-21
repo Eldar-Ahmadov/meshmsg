@@ -142,8 +142,10 @@ impl AliasConfig {
         Ok(config)
     }
 
-    pub(crate) fn set(dir: &Path, alias: &str) -> Result<Self> {
-        let alias = normalize_alias(alias)?;
+    /// Sets and enables `alias`, which the caller got from [`normalize_alias`]
+    /// before any state was touched.
+    pub(crate) fn set(dir: &Path, alias: String) -> Result<Self> {
+        debug_assert!(validate_alias(&alias).is_ok());
         Self::mutate(dir, move |config| {
             config.alias = Some(alias);
             config.enabled = true;
@@ -161,8 +163,10 @@ impl AliasConfig {
         })
     }
 
-    pub(crate) fn reset_hostname(dir: &Path) -> Result<Self> {
-        let hostname = short_hostname()?;
+    /// Captures and enables `hostname`, which the caller got from
+    /// [`short_hostname`] before any state was touched.
+    pub(crate) fn reset_hostname(dir: &Path, hostname: String) -> Result<Self> {
+        debug_assert!(validate_alias(&hostname).is_ok());
         Self::mutate(dir, move |config| {
             config.hostname = Some(hostname);
             config.alias = None;
@@ -209,7 +213,8 @@ pub(crate) fn validate_alias(value: &str) -> Result<()> {
     Ok(())
 }
 
-fn short_hostname() -> Result<String> {
+/// The OS hostname up to its first dot, as a valid alias.
+pub(crate) fn short_hostname() -> Result<String> {
     let hostname = hostname::get().context("read OS hostname")?;
     let hostname = hostname
         .to_str()
@@ -254,7 +259,7 @@ mod tests {
         };
         state.save_new_with_alias(&dir, false, &mut alias).unwrap();
 
-        let set = AliasConfig::set(&dir, "My-Node").unwrap();
+        let set = AliasConfig::set(&dir, normalize_alias("My-Node").unwrap()).unwrap();
         assert_eq!(set.effective(), Some("my-node"));
         let cleared = AliasConfig::clear(&dir).unwrap();
         assert_eq!(cleared.hostname(), Some("captured-host"));

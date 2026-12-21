@@ -1,0 +1,769 @@
+//! Preparing a state directory for a [`Node`](crate::Node), for
+//! applications that embed the node and so cannot ask the `meshmsg` command
+//! line to do it.
+//!
+//! A node starts only on a directory that holds an identity and a topic.
+//! [`init`] creates both, [`join`] takes the topic from an invite token, and
+//! [`inspect`] tells an application which of the two, if either, has already
+//! happened. [`invite`] reads the token to hand to the next peer, and
+//! [`alias`], [`set_alias`], [`clear_alias`] and [`reset_alias_to_hostname`]
+//! manage the name the node advertises.
+//!
+//! `meshmsg init`, `join`, `invite`, `alias` and `doctor` are these
+//! functions plus argument parsing and printing.
+//!
+//! Nothing here needs a running node or a tokio runtime. The functions do
+//! blocking file I/O, including the syncs that make a commit durable, so an
+//! async caller should run them on a blocking thread. Those that change
+//! state take the state lock a running node holds and fail with
+//! [`SetupErrorKind::StateInUse`] while one does; those that only read
+//! ([`inspect`], [`invite`], [`alias`]) work beside a running node. A node
+//! reads its alias when it starts, so an alias change needs the node
+//! stopped and applies from its next start.
+
+use crate::{
+    alias::{normalize_alias, short_hostname, AliasConfig},
+    config::{State, StateAlreadyExists, StateInUse},
+    ids::peer_id,
+    invite::{configured_details, Invite},
+    persistent::{PersistentError, PersistentErrorKind},
+};
+use iroh::PublicKey;
+use meshmsg_protocol::{PeerId, TopicId};
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+};
+
+/// How to create a fresh topic and identity with [`init`].
+///
+/// Construct with [`InitOptions::new`], which makes the same choices as
+/// `meshmsg init` without flags, then adjust the public fields.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct InitOptions {
+    /// The state directory. It is created, owner-only, if it does not exist.
+    pub state_dir: PathBuf,
+    /// Replace state that is already there, as `--force` does. The previous
+    /// identity and topic are abandoned: the node gets a new peer ID.
+    pub force: bool,
+    /// Capture the short OS hostname and advertise it as the node's alias.
+    /// When false, as with `--no-default-alias`, the hostname is not read
+    /// and the node advertises no alias until [`set_alias`] gives it one.
+    ///
+    /// An Android application should turn this off and call [`set_alias`]
+    /// with a name of its own: the hostname of an Android device does not
+    /// identify it.
+    pub hostname_alias: bool,
+}
+
+impl InitOptions {
+    /// Options for `state_dir` that keep existing state and advertise the
+    /// hostname.
+    pub fn new(state_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            state_dir: state_dir.into(),
+            force: false,
+            hostname_alias: true,
+        }
+    }
+}
+
+/// How to adopt an invite with [`join`].
+///
+/// Construct with [`JoinOptions::new`], which makes the same choices as
+/// `meshmsg join` without flags, then adjust the public fields.
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct JoinOptions {
+    /// The state directory. It is created, owner-only, if it does not exist.
+    pub state_dir: PathBuf,
+    /// The invite token, exactly as [`StoredInvite::token`] or
+    /// `meshmsg invite` produced it. It is stored verbatim. Anyone holding
+    /// it can join the topic, so `Debug` output leaves it out.
+    pub token: String,
+    /// Publish this node's endpoint into its stored invite once it is
+    /// online, as `--advertise-self` does, so that the invite it hands on
+    /// lists it as a bootstrap peer. An invite holds a limited number of
+    /// bootstrap peers; see [`SetupErrorKind::InviteFull`].
+    pub advertise_self: bool,
+    /// Replace state that is already there, as `--force` does. The previous
+    /// identity and topic are abandoned: the node gets a new peer ID.
+    pub force: bool,
+    /// Capture the short OS hostname and advertise it as the node's alias;
+    /// see [`InitOptions::hostname_alias`].
+    pub hostname_alias: bool,
+}
+
+impl JoinOptions {
+    /// Options for joining from `token` into `state_dir` that keep existing
+    /// state, do not advertise this node as a bootstrap peer, and advertise
+    /// the hostname.
+    pub fn new(state_dir: impl Into<PathBuf>, token: impl Into<String>) -> Self {
+        Self {
+            state_dir: state_dir.into(),
+            token: token.into(),
+            advertise_self: false,
+            force: false,
+            hostname_alias: true,
+        }
+    }
+}
+
+impl fmt::Debug for JoinOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JoinOptions")
+            .field("state_dir", &self.state_dir)
+            .field("advertise_self", &self.advertise_self)
+            .field("force", &self.force)
+            .field("hostname_alias", &self.hostname_alias)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a state directory holds: the node's identity and topic, how it
+/// finds the topic's other peers, and the alias it advertises.
+///
+/// [`init`] and [`join`] return it for the state they created and
+/// [`inspect`] for the state it found. A node started on the directory
+/// reports the same `peer` and `topic` in its
+/// [`Status`](crate::protocol::Status) and events.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StateSummary {
+    /// The node's identity, by which peers address it.
+    pub peer: PeerId,
+    /// The topic the node joins.
+    pub topic: TopicId,
+    /// Whether the node publishes its endpoint into the stored invite when
+    /// it comes online. Always true after [`init`].
+    pub advertises_self: bool,
+    /// Whether an invite is stored; see [`invite`].
+    pub has_invite: bool,
+    /// How many bootstrap peers the stored invite lists.
+    pub bootstrap_peer_count: usize,
+    /// Whether the stored invite lists this node as a bootstrap peer.
+    pub self_advertised: bool,
+    /// The alias selection.
+    pub alias: AliasSettings,
+}
+
+impl StateSummary {
+    fn new(
+        identity: PublicKey,
+        state: &State,
+        invite: Option<&Invite>,
+        alias: &AliasConfig,
+    ) -> Self {
+        let (has_invite, bootstrap_peer_count, self_advertised) =
+            configured_details(invite, identity);
+        Self {
+            peer: peer_id(identity),
+            topic: state.topic,
+            advertises_self: state.advertise_self,
+            has_invite,
+            bootstrap_peer_count,
+            self_advertised,
+            alias: AliasSettings::of(alias),
+        }
+    }
+}
+
+/// The alias a node advertises to its topic, and where it comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AliasSettings {
+    /// Whether the node advertises an alias at all.
+    pub enabled: bool,
+    /// The short OS hostname captured by [`init`], [`join`] or
+    /// [`reset_alias_to_hostname`]. [`clear_alias`] keeps it.
+    pub hostname: Option<String>,
+    /// The alias chosen with [`set_alias`]. It takes precedence over the
+    /// hostname.
+    pub custom: Option<String>,
+}
+
+impl AliasSettings {
+    fn of(config: &AliasConfig) -> Self {
+        Self {
+            enabled: config.enabled(),
+            hostname: config.hostname().map(str::to_owned),
+            custom: config.custom().map(str::to_owned),
+        }
+    }
+
+    /// The alias the node advertises: the custom alias, otherwise the
+    /// captured hostname, and nothing while advertising is disabled.
+    pub fn effective(&self) -> Option<&str> {
+        if !self.enabled {
+            return None;
+        }
+        self.custom.as_deref().or(self.hostname.as_deref())
+    }
+}
+
+/// The invite stored in a state directory, as [`invite`] returns it.
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StoredInvite {
+    /// The token to give to a peer that should join, exactly as stored.
+    /// Anyone holding it can join the topic, so `Debug` output leaves it
+    /// out.
+    pub token: String,
+    /// Whether this node publishes its endpoint into the invite when it
+    /// comes online.
+    pub advertises_self: bool,
+    /// How many bootstrap peers the invite lists.
+    pub bootstrap_peer_count: usize,
+    /// Whether the invite lists this node as a bootstrap peer.
+    pub self_advertised: bool,
+}
+
+impl fmt::Debug for StoredInvite {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredInvite")
+            .field("advertises_self", &self.advertises_self)
+            .field("bootstrap_peer_count", &self.bootstrap_peer_count)
+            .field("self_advertised", &self.self_advertised)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What [`inspect`] found in a state directory.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum StateStatus {
+    /// Nothing has been committed: the directory or its `config.json` does
+    /// not exist. [`init`] and [`join`] do not need `force` here.
+    Uninitialized,
+    /// The state passes the checks `meshmsg doctor` makes, which are the
+    /// ones [`Node::start`](crate::Node::start) makes of the identity,
+    /// topic, invite and alias before it starts networking. This does not
+    /// say whether a node is running on the directory right now.
+    Ready(StateSummary),
+    /// State is there but fails those checks, for the reason given. A node
+    /// will not start on it; [`init`] or [`join`] with `force` replaces it.
+    Broken(anyhow::Error),
+}
+
+/// The situations a setup operation can end in that an application is
+/// expected to handle, as opposed to report. See [`SetupError::kind`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SetupErrorKind {
+    /// [`init`] or [`join`] found committed state and `force` was not set.
+    /// Nothing was changed; setting `force` replaces the state.
+    AlreadyInitialized,
+    /// A running node, in this process or a `meshmsg daemon`, holds the
+    /// state lock, so the state cannot be changed. Nothing was changed;
+    /// stop the node and retry.
+    StateInUse,
+    /// The token given to [`join`] is not an invite this version can read.
+    /// Nothing was changed.
+    InvalidInvite,
+    /// [`join`] was asked to advertise this node, but the invite already
+    /// lists as many bootstrap peers as an invite can hold. Nothing was
+    /// changed; joining without `advertise_self` works.
+    InviteFull,
+    /// The alias given to [`set_alias`] is not a valid alias: 1 to 63 ASCII
+    /// letters, digits and hyphens, starting and ending with a letter or
+    /// digit. Nothing was changed.
+    InvalidAlias,
+    /// The OS hostname could not be read or is not a valid alias, so it
+    /// cannot be captured as the default alias. Nothing was changed;
+    /// [`init`] and [`join`] work with `hostname_alias` off, and
+    /// [`set_alias`] can then name the node.
+    HostnameUnusable,
+    /// Any other failure, such as an I/O error or corrupt state. Only the
+    /// error's text says what went wrong.
+    Other,
+}
+
+/// Why a setup operation failed.
+///
+/// [`kind`](Self::kind) tells the expected situations apart. The error
+/// itself displays as the underlying failure and has that failure's
+/// sources, so it converts into an `anyhow::Error` with `?`, and formatted
+/// with `{:#}`, before or after that conversion, it is the text the
+/// `meshmsg` command prints after `error: `.
+#[derive(Debug)]
+pub struct SetupError {
+    kind: SetupErrorKind,
+    error: anyhow::Error,
+}
+
+impl SetupError {
+    fn new(kind: SetupErrorKind, error: anyhow::Error) -> Self {
+        Self { kind, error }
+    }
+
+    /// An error from loading or committing state.
+    fn from_state(error: anyhow::Error) -> Self {
+        let kind = if error.is::<StateAlreadyExists>() {
+            SetupErrorKind::AlreadyInitialized
+        } else if error.is::<StateInUse>() {
+            SetupErrorKind::StateInUse
+        } else {
+            SetupErrorKind::Other
+        };
+        Self::new(kind, error)
+    }
+
+    /// Which situation this is.
+    pub fn kind(&self) -> SetupErrorKind {
+        self.kind
+    }
+}
+
+impl fmt::Display for SetupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // With the caller's flags: the head alone for `{}`, which is what
+        // anyhow asks of an error it wraps, and the whole chain for `{:#}`.
+        fmt::Display::fmt(&self.error, f)
+    }
+}
+
+impl std::error::Error for SetupError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.error.source()
+    }
+}
+
+/// Creates a fresh topic and a new identity in `options.state_dir`, as
+/// `meshmsg init` does, and returns what it committed.
+///
+/// The state has no invite yet: the first node to come online on it writes
+/// one. Fails with [`SetupErrorKind::AlreadyInitialized`],
+/// [`SetupErrorKind::StateInUse`] or [`SetupErrorKind::HostnameUnusable`]
+/// in the situations those describe.
+pub fn init(options: InitOptions) -> Result<StateSummary, SetupError> {
+    let InitOptions {
+        state_dir,
+        force,
+        hostname_alias,
+    } = options;
+    let mut alias = default_alias(hostname_alias)?;
+    let state = State::new_topic();
+    let identity = state
+        .save_new_with_alias(&state_dir, force, &mut alias)
+        .map_err(SetupError::from_state)?;
+    Ok(StateSummary::new(identity, &state, None, &alias))
+}
+
+/// Stores the topic and bootstrap peers of `options.token` with a new
+/// identity in `options.state_dir`, as `meshmsg join` does, and returns
+/// what it committed.
+///
+/// Nothing is contacted: whether the bootstrap peers are reachable shows
+/// when a node starts. Fails with [`SetupErrorKind::InvalidInvite`],
+/// [`SetupErrorKind::InviteFull`], [`SetupErrorKind::AlreadyInitialized`],
+/// [`SetupErrorKind::StateInUse`] or [`SetupErrorKind::HostnameUnusable`]
+/// in the situations those describe.
+pub fn join(options: JoinOptions) -> Result<StateSummary, SetupError> {
+    let JoinOptions {
+        state_dir,
+        token,
+        advertise_self,
+        force,
+        hostname_alias,
+    } = options;
+    let invite: Invite = token
+        .parse()
+        .map_err(|error| SetupError::new(SetupErrorKind::InvalidInvite, error))?;
+    let mut alias = default_alias(hostname_alias)?;
+    // A newly generated identity cannot already be in this invite. Check
+    // before the commit creates an identity generation or replaces state.
+    if advertise_self {
+        invite
+            .ensure_room_for_new_bootstrap_peer()
+            .map_err(|error| SetupError::new(SetupErrorKind::InviteFull, error))?;
+    }
+    let state = State::from_invite(token, &invite, advertise_self);
+    let identity = state
+        .save_new_with_alias(&state_dir, force, &mut alias)
+        .map_err(SetupError::from_state)?;
+    Ok(StateSummary::new(identity, &state, Some(&invite), &alias))
+}
+
+/// Captures the alias selection for new state before anything is replaced.
+fn default_alias(hostname_alias: bool) -> Result<AliasConfig, SetupError> {
+    AliasConfig::prepare(hostname_alias)
+        .map_err(|error| SetupError::new(SetupErrorKind::HostnameUnusable, error))
+}
+
+/// Reads the invite stored in `state_dir`, as `meshmsg invite` does.
+///
+/// `Ok(None)` means the state is sound but has no invite yet: it was
+/// created by [`init`] and no node has come online on it. Starting a node
+/// writes the invite. State created by [`join`] always has one.
+///
+/// This takes no lock and can be called while a node runs.
+pub fn invite(state_dir: impl AsRef<Path>) -> Result<Option<StoredInvite>, SetupError> {
+    let (state, secret) =
+        State::load_for_doctor(state_dir.as_ref()).map_err(SetupError::from_state)?;
+    let invite = state.validate().map_err(SetupError::from_state)?;
+    let Some((token, invite)) = state.invite.zip(invite) else {
+        return Ok(None);
+    };
+    let (_, bootstrap_peer_count, self_advertised) =
+        configured_details(Some(&invite), secret.public());
+    Ok(Some(StoredInvite {
+        token,
+        advertises_self: state.advertise_self,
+        bootstrap_peer_count,
+        self_advertised,
+    }))
+}
+
+/// Reads the alias selection of `state_dir`, as `meshmsg alias show` does.
+///
+/// This takes no lock and can be called while a node runs.
+pub fn alias(state_dir: impl AsRef<Path>) -> Result<AliasSettings, SetupError> {
+    load_summary(state_dir.as_ref())
+        .map(|summary| summary.alias)
+        .map_err(SetupError::from_state)
+}
+
+/// Makes `alias`, lowercased, the alias the node advertises, and enables
+/// advertising it, as `meshmsg alias set` does.
+///
+/// Fails with [`SetupErrorKind::InvalidAlias`] or
+/// [`SetupErrorKind::StateInUse`] in the situations those describe.
+pub fn set_alias(state_dir: impl AsRef<Path>, alias: &str) -> Result<AliasSettings, SetupError> {
+    let alias = normalize_alias(alias)
+        .map_err(|error| SetupError::new(SetupErrorKind::InvalidAlias, error))?;
+    changed_alias(AliasConfig::set(state_dir.as_ref(), alias))
+}
+
+/// Removes the custom alias and stops the node advertising any alias, as
+/// `meshmsg alias clear` does. Peers can still address the node by its peer
+/// ID.
+///
+/// Fails with [`SetupErrorKind::StateInUse`] while a node runs.
+pub fn clear_alias(state_dir: impl AsRef<Path>) -> Result<AliasSettings, SetupError> {
+    changed_alias(AliasConfig::clear(state_dir.as_ref()))
+}
+
+/// Captures the current short OS hostname, removes the custom alias and
+/// advertises the hostname, as `meshmsg alias reset-hostname` does.
+///
+/// Fails with [`SetupErrorKind::HostnameUnusable`] or
+/// [`SetupErrorKind::StateInUse`] in the situations those describe.
+pub fn reset_alias_to_hostname(state_dir: impl AsRef<Path>) -> Result<AliasSettings, SetupError> {
+    let hostname = short_hostname()
+        .map_err(|error| SetupError::new(SetupErrorKind::HostnameUnusable, error))?;
+    changed_alias(AliasConfig::reset_hostname(state_dir.as_ref(), hostname))
+}
+
+fn changed_alias(changed: anyhow::Result<AliasConfig>) -> Result<AliasSettings, SetupError> {
+    changed
+        .map(|config| AliasSettings::of(&config))
+        .map_err(SetupError::from_state)
+}
+
+/// Reports whether `state_dir` still needs [`init`] or [`join`], is ready
+/// for [`Node::start`](crate::Node::start), or holds state that is broken.
+///
+/// This only reads: it creates nothing, takes no lock, and can be called
+/// while a node runs.
+pub fn inspect(state_dir: impl AsRef<Path>) -> StateStatus {
+    let dir = state_dir.as_ref();
+    let state = match State::load(dir) {
+        Ok(state) => state,
+        // Only config.json is read here, and only a genuinely absent
+        // directory entry reads as missing: a dangling link does not.
+        Err(error)
+            if error
+                .downcast_ref::<PersistentError>()
+                .is_some_and(|error| error.kind() == PersistentErrorKind::Missing) =>
+        {
+            return StateStatus::Uninitialized;
+        }
+        Err(error) => return StateStatus::Broken(error),
+    };
+    match summarize(dir, state) {
+        Ok(summary) => StateStatus::Ready(summary),
+        Err(error) => StateStatus::Broken(error),
+    }
+}
+
+/// The checks of `meshmsg doctor`, and the facts it reports.
+pub(crate) fn load_summary(dir: &Path) -> anyhow::Result<StateSummary> {
+    summarize(dir, State::load(dir)?)
+}
+
+fn summarize(dir: &Path, state: State) -> anyhow::Result<StateSummary> {
+    let secret = state.load_identity(dir)?;
+    let invite = state.validate_for_identity(secret.public())?;
+    let alias = AliasConfig::load_for_identity(dir, secret.public())?;
+    Ok(StateSummary::new(
+        secret.public(),
+        &state,
+        invite.as_ref(),
+        &alias,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    //! These prepare state directories the way an embedding application
+    //! does, with this module's public functions. The only other thing they
+    //! reach for is a fixture: an invite that is full.
+
+    use super::*;
+    use std::fs;
+
+    /// A state directory path that does not exist yet.
+    fn unused_dir() -> PathBuf {
+        std::env::temp_dir().join(format!("meshmsg-setup-test-{}", rand::random::<u64>()))
+    }
+
+    /// `init` options that do not depend on this machine's hostname.
+    fn init_options(dir: &Path) -> InitOptions {
+        let mut options = InitOptions::new(dir);
+        options.hostname_alias = false;
+        options
+    }
+
+    /// `join` options that do not depend on this machine's hostname.
+    fn join_options(dir: &Path, token: &str) -> JoinOptions {
+        let mut options = JoinOptions::new(dir, token);
+        options.hostname_alias = false;
+        options
+    }
+
+    fn ready(dir: &Path) -> StateSummary {
+        match inspect(dir) {
+            StateStatus::Ready(summary) => summary,
+            other => panic!("expected ready state, got {other:?}"),
+        }
+    }
+
+    /// An invite that lists as many bootstrap peers as an invite can hold.
+    fn full_invite_token() -> String {
+        Invite {
+            topic: iroh_gossip::TopicId::from_bytes([9; 32]),
+            bootstrap_peers: (0..crate::invite::MAX_BOOTSTRAP_PEERS)
+                .map(|_| iroh::EndpointAddr::new(iroh::SecretKey::generate().public()))
+                .collect(),
+        }
+        .to_string()
+    }
+
+    #[test]
+    fn existing_state_is_kept_unless_replacing_it_is_asked_for() {
+        let dir = unused_dir();
+        let created = init(init_options(&dir)).unwrap();
+        let config = fs::read(dir.join("config.json")).unwrap();
+        let token = full_invite_token();
+
+        let initialized_twice = init(init_options(&dir)).unwrap_err();
+        let joined_over = join(join_options(&dir, &token)).unwrap_err();
+        for refused in [initialized_twice, joined_over] {
+            assert_eq!(refused.kind(), SetupErrorKind::AlreadyInitialized);
+            assert_eq!(
+                format!("{:#}", anyhow::Error::new(refused)),
+                "state already exists (use --force to replace it)"
+            );
+        }
+        assert_eq!(fs::read(dir.join("config.json")).unwrap(), config);
+        assert_eq!(ready(&dir), created);
+
+        let mut options = init_options(&dir);
+        options.force = true;
+        let replaced = init(options).unwrap();
+        assert_ne!(replaced.peer, created.peer);
+        assert_ne!(replaced.topic, created.topic);
+        assert_eq!(ready(&dir), replaced);
+
+        let mut options = join_options(&dir, &token);
+        options.force = true;
+        let joined = join(options).unwrap();
+        assert_ne!(joined.peer, replaced.peer);
+        assert!(joined.has_invite && !joined.advertises_self);
+        assert_eq!(
+            joined.bootstrap_peer_count,
+            crate::invite::MAX_BOOTSTRAP_PEERS
+        );
+        assert_eq!(ready(&dir), joined);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_unusable_invite_is_rejected_before_any_state_is_touched() {
+        let dir = unused_dir();
+        for token in ["", "not an invite", "aaaa"] {
+            let malformed = join(join_options(&dir, token)).unwrap_err();
+            assert_eq!(malformed.kind(), SetupErrorKind::InvalidInvite, "{token:?}");
+        }
+        // A full invite is a sound invite that cannot take one more peer.
+        let token = full_invite_token();
+        let mut advertising = join_options(&dir, &token);
+        advertising.advertise_self = true;
+        let full = join(advertising.clone()).unwrap_err();
+        assert_eq!(full.kind(), SetupErrorKind::InviteFull, "{full:#}");
+        assert!(!dir.exists());
+
+        // Nor does either failure replace state when replacing was asked for.
+        let created = init(init_options(&dir)).unwrap();
+        let config = fs::read(dir.join("config.json")).unwrap();
+        let files = fs::read_dir(&dir).unwrap().count();
+        let mut malformed = join_options(&dir, "not an invite");
+        malformed.force = true;
+        advertising.force = true;
+        assert_eq!(
+            join(malformed).unwrap_err().kind(),
+            SetupErrorKind::InvalidInvite
+        );
+        assert_eq!(
+            join(advertising).unwrap_err().kind(),
+            SetupErrorKind::InviteFull
+        );
+        assert_eq!(fs::read(dir.join("config.json")).unwrap(), config);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), files);
+        assert_eq!(ready(&dir), created);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn alias_changes_are_persistent_and_reject_invalid_names() {
+        let dir = unused_dir();
+        init(init_options(&dir)).unwrap();
+
+        let set = set_alias(&dir, "Node-1").unwrap();
+        assert_eq!((set.enabled, set.effective()), (true, Some("node-1")));
+        assert_eq!(alias(&dir).unwrap(), set);
+        for invalid in [
+            "",
+            "-node",
+            "node-",
+            "node_1",
+            "node.local",
+            "é",
+            &"a".repeat(64),
+        ] {
+            let refused = set_alias(&dir, invalid).unwrap_err();
+            assert_eq!(refused.kind(), SetupErrorKind::InvalidAlias, "{invalid:?}");
+        }
+        assert_eq!(alias(&dir).unwrap(), set);
+        assert_eq!(ready(&dir).alias, set);
+
+        let cleared = clear_alias(&dir).unwrap();
+        assert_eq!((cleared.enabled, cleared.custom.as_deref()), (false, None));
+        assert_eq!(cleared.effective(), None);
+        assert_eq!(alias(&dir).unwrap(), cleared);
+        fs::remove_dir_all(&dir).unwrap();
+
+        // Without state there is no alias to read or change.
+        assert_eq!(alias(&dir).unwrap_err().kind(), SetupErrorKind::Other);
+        assert_eq!(invite(&dir).unwrap_err().kind(), SetupErrorKind::Other);
+        assert_eq!(
+            set_alias(&dir, "node-1").unwrap_err().kind(),
+            SetupErrorKind::Other
+        );
+        // Taking the state lock may have created the directory.
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Whether this machine's hostname is a valid alias is not the test's to
+    /// decide: either the hostname is captured, or nothing is committed and
+    /// the failure says so.
+    #[test]
+    fn the_default_alias_is_the_hostname_or_a_typed_refusal() {
+        let dir = unused_dir();
+        match init(InitOptions::new(&dir)) {
+            Ok(created) => {
+                assert!(created.alias.enabled);
+                assert!(created.alias.hostname.is_some());
+                assert_eq!(created.alias.effective(), created.alias.hostname.as_deref());
+
+                let custom = set_alias(&dir, "custom").unwrap();
+                assert_eq!(custom.hostname, created.alias.hostname);
+                assert_eq!(custom.effective(), Some("custom"));
+                // Clearing keeps the captured hostname but stops advertising it.
+                let cleared = clear_alias(&dir).unwrap();
+                assert_eq!(cleared.hostname, created.alias.hostname);
+                assert_eq!(cleared.effective(), None);
+                assert_eq!(reset_alias_to_hostname(&dir).unwrap(), created.alias);
+                fs::remove_dir_all(dir).unwrap();
+            }
+            Err(refused) => {
+                assert_eq!(
+                    refused.kind(),
+                    SetupErrorKind::HostnameUnusable,
+                    "{refused:#}"
+                );
+                assert!(!dir.exists());
+                let joining = join(JoinOptions::new(&dir, full_invite_token())).unwrap_err();
+                assert_eq!(joining.kind(), SetupErrorKind::HostnameUnusable);
+                assert!(!dir.exists());
+                // The application's way out: capture nothing, then name the node.
+                init(init_options(&dir)).unwrap();
+                let resetting = reset_alias_to_hostname(&dir).unwrap_err();
+                assert_eq!(resetting.kind(), SetupErrorKind::HostnameUnusable);
+                assert_eq!(set_alias(&dir, "named").unwrap().effective(), Some("named"));
+                fs::remove_dir_all(dir).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_setup_error_prints_like_the_failure_it_classifies() {
+        let failure = || anyhow::Error::new(StateInUse).context("commit the new identity");
+        let expected = format!("{:#}", failure());
+        assert_eq!(
+            expected,
+            "commit the new identity: state is in use by a running meshmsg daemon"
+        );
+
+        // The kind is found under any context, and the text keeps all of it.
+        let error = SetupError::from_state(failure());
+        assert_eq!(error.kind(), SetupErrorKind::StateInUse);
+        assert_eq!(error.to_string(), "commit the new identity");
+        assert_eq!(format!("{error:#}"), expected);
+        assert_eq!(format!("{:#}", anyhow::Error::new(error)), expected);
+
+        let error = SetupError::from_state(anyhow::Error::new(StateAlreadyExists));
+        assert_eq!(error.kind(), SetupErrorKind::AlreadyInitialized);
+        let error = SetupError::from_state(anyhow::anyhow!("disk full"));
+        assert_eq!(error.kind(), SetupErrorKind::Other);
+    }
+
+    #[test]
+    fn debug_output_leaves_the_invite_token_out() {
+        let token = full_invite_token();
+        let options = format!("{:?}", JoinOptions::new("state", token.as_str()));
+        assert!(
+            options.contains("state_dir") && !options.contains(&token),
+            "{options}"
+        );
+        let stored = StoredInvite {
+            token: token.clone(),
+            advertises_self: true,
+            bootstrap_peer_count: 1,
+            self_advertised: true,
+        };
+        let stored = format!("{stored:?}");
+        assert!(
+            stored.contains("bootstrap_peer_count") && !stored.contains(&token),
+            "{stored}"
+        );
+    }
+
+    #[test]
+    fn results_and_errors_cross_threads_and_convert_into_anyhow() {
+        fn value<T: Clone + Send + Sync + 'static>() {}
+        fn error<T: std::error::Error + Send + Sync + 'static>() {}
+        fn sendable<T: Send + Sync + 'static>() {}
+        value::<InitOptions>();
+        value::<JoinOptions>();
+        value::<StateSummary>();
+        value::<AliasSettings>();
+        value::<StoredInvite>();
+        value::<SetupErrorKind>();
+        error::<SetupError>();
+        sendable::<StateStatus>();
+        // Type-checked only, never run.
+        let _ = |dir: &Path| -> anyhow::Result<PeerId> { Ok(init(InitOptions::new(dir))?.peer) };
+    }
+}

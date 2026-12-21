@@ -1,10 +1,7 @@
 use crate::{
-    alias::AliasConfig,
-    config::State,
     contracts,
-    invite::configured_details,
     ipc::{send_request_checked, subscribe},
-    output,
+    output, setup,
 };
 use anyhow::{Context, Result};
 use meshmsg_protocol::{OfferId, OperationId, Request, RequestId};
@@ -358,18 +355,15 @@ pub(crate) async fn stop(dir: &Path, json: bool) -> Result<()> {
 }
 
 pub(crate) async fn doctor(dir: &Path, json: bool) -> Result<()> {
-    let (state, secret) = State::load_for_doctor(dir)?;
-    let invite = state.validate_for_identity(secret.public())?;
-    let alias_config = AliasConfig::load_for_identity(dir, secret.public())?;
-    let (has_invite, bootstrap_peer_count, self_advertised) =
-        configured_details(invite.as_ref(), secret.public());
+    let state = setup::load_summary(dir)?;
     let value = serde_json::json!({
         "type":"doctor", "request_id":RequestId::new_random().to_string(),
-        "ok":true, "peer":secret.public().to_string(), "topic":state.topic,
-        "advertises_self":state.advertise_self, "has_invite":has_invite,
-        "bootstrap_peer_count":bootstrap_peer_count, "self_advertised":self_advertised,
-        "alias":alias_config.effective(), "alias_enabled":alias_config.enabled(),
-        "captured_hostname":alias_config.hostname(), "custom_alias":alias_config.custom()
+        "ok":true, "peer":state.peer, "topic":state.topic,
+        "advertises_self":state.advertises_self, "has_invite":state.has_invite,
+        "bootstrap_peer_count":state.bootstrap_peer_count,
+        "self_advertised":state.self_advertised,
+        "alias":state.alias.effective(), "alias_enabled":state.alias.enabled,
+        "captured_hostname":state.alias.hostname, "custom_alias":state.alias.custom
     });
     output::doctor(json, &value);
     Ok(())
@@ -378,7 +372,7 @@ pub(crate) async fn doctor(dir: &Path, json: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::invite::Invite;
+    use crate::{config::State, invite::Invite};
     use iroh::SecretKey;
     use iroh_gossip::TopicId;
 
