@@ -490,11 +490,15 @@ impl Daemon {
                                 now,
                             );
                         }
-                        // Refused, but perhaps only for its timestamps.
+                        // Refused, but perhaps only for its timestamps. A
+                        // correctly signed record still shows that the
+                        // presence swarm delivers, so a wrong clock on
+                        // either side does not set off presence repairs.
                         Err(_) => {
                             if let Some((signer, order)) =
                                 presence::signed_order(&message.content, self.topic)
                             {
+                                self.presence_health.received(now);
                                 return self.bootstrap_redial.heard(signer, order, now);
                             }
                         }
