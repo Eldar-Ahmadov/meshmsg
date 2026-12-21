@@ -150,7 +150,9 @@ enum Swarm {
 /// Gossip ignores a join to a peer in its active view, and after a peer was
 /// killed the view can hold it for a minute or more until the dead connection
 /// times out. A re-dial made while this daemon's own neighbor list held the
-/// peer is therefore repeated as soon as the peer leaves that list.
+/// peer is therefore repeated as soon as the peer leaves that list, once per
+/// silence: a live peer that cannot announce also leaves neighbor lists, as
+/// the overlay rewires, and must not earn a re-dial each time.
 struct BootstrapRedial {
     /// The invite's bootstrap peers other than this node, at most
     /// `MAX_BOOTSTRAP_PEERS`, in invite order.
@@ -170,6 +172,8 @@ struct BootstrapContact {
     /// Swarms whose last re-dial Gossip likely ignored, for the peer was in
     /// this daemon's neighbor list there.
     absorbed: [bool; 2],
+    /// Whether this silence already had its repeated re-dial.
+    repeated: bool,
 }
 
 fn random_jitter(max: Duration) -> Duration {
@@ -190,6 +194,7 @@ impl BootstrapRedial {
                     latest: None,
                     due: now + BOOTSTRAP_SILENT_AFTER + jitter(BOOTSTRAP_REDIAL_JITTER),
                     absorbed: [false; 2],
+                    repeated: false,
                 };
                 (*peer, contact)
             })
@@ -226,6 +231,7 @@ impl BootstrapRedial {
         contact.heard = now;
         contact.due = now + BOOTSTRAP_SILENT_AFTER + jitter(BOOTSTRAP_REDIAL_JITTER);
         contact.absorbed = [false; 2];
+        contact.repeated = false;
         reappeared
     }
 
@@ -251,15 +257,20 @@ impl BootstrapRedial {
     /// in this daemon's neighbor list there, which Gossip ignores.
     fn absorbed(&mut self, peer: iroh::PublicKey, swarm: Swarm) {
         if let Some(contact) = self.contact(peer) {
-            contact.absorbed[swarm as usize] = true;
+            if !contact.repeated {
+                contact.absorbed[swarm as usize] = true;
+            }
         }
     }
 
     /// `peer` left this daemon's neighbor list in `swarm`. If that list
-    /// absorbed its last re-dial, the re-dial is due again now.
+    /// absorbed its last re-dial, and this silence had no repeat yet, the
+    /// re-dial is due again now.
     fn neighbor_down(&mut self, peer: iroh::PublicKey, swarm: Swarm, now: tokio::time::Instant) {
         if let Some(contact) = self.contact(peer) {
             if std::mem::take(&mut contact.absorbed[swarm as usize]) {
+                contact.absorbed = [false; 2];
+                contact.repeated = true;
                 contact.due = contact.due.min(now);
             }
         }
@@ -1047,11 +1058,25 @@ mod tests {
         redial.neighbor_down(peer, Swarm::Broadcast, at(85));
         assert!(redial.take_due(at(85)).is_empty());
         assert_eq!(redial.take_due(at(110)), vec![peer]);
-        // Hearing the peer clears an absorbed re-dial.
+        // Nor is any later re-dial of this silence, as a live peer that
+        // cannot announce keeps leaving neighbor lists while the overlay
+        // rewires.
+        redial.absorbed(peer, Swarm::Broadcast);
+        redial.neighbor_down(peer, Swarm::Broadcast, at(115));
+        assert!(redial.take_due(at(115)).is_empty());
+        assert_eq!(redial.take_due(at(140)), vec![peer]);
+        // Hearing the peer starts a new silence, with a repeat of its own,
+        // and clears an absorbed re-dial.
+        assert!(redial.heard(peer, (1, [0; 16]), at(141)));
+        assert_eq!(redial.take_due(at(206)), vec![peer]);
         redial.absorbed(peer, Swarm::Presence);
-        assert!(redial.heard(peer, (1, [0; 16]), at(111)));
-        redial.neighbor_down(peer, Swarm::Presence, at(112));
-        assert!(redial.take_due(at(112)).is_empty());
+        assert!(redial.heard(peer, (2, [0; 16]), at(207)));
+        redial.neighbor_down(peer, Swarm::Presence, at(208));
+        assert!(redial.take_due(at(208)).is_empty());
+        assert_eq!(redial.take_due(at(272)), vec![peer]);
+        redial.absorbed(peer, Swarm::Presence);
+        redial.neighbor_down(peer, Swarm::Presence, at(280));
+        assert_eq!(redial.take_due(at(280)), vec![peer]);
     }
 
     #[test]
