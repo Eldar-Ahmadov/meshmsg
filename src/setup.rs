@@ -510,10 +510,12 @@ mod tests {
     //! does, with this module's public functions, and run nodes on them
     //! through [`Node`]'s public API. The only other things they reach for
     //! are fixtures: `start_offline`, which lets a node start without
-    //! internet access, an invite that is full, and files damaged on disk.
+    //! internet access, `with_hostname`, which stands in for the machine's
+    //! hostname, an invite that is full, and files damaged on disk.
 
     use super::*;
     use crate::{
+        alias::with_hostname,
         node::start_offline,
         protocol::{Event, Request, Response, Status},
         Node, NodeOptions,
@@ -825,46 +827,145 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// Whether this machine's hostname is a valid alias is not the test's to
-    /// decide: either the hostname is captured, or nothing is committed and
-    /// the failure says so.
     #[test]
-    fn the_default_alias_is_the_hostname_or_a_typed_refusal() {
-        let dir = unused_dir();
-        match init(InitOptions::new(&dir)) {
-            Ok(created) => {
-                assert!(created.alias.enabled);
-                assert!(created.alias.hostname.is_some());
-                assert_eq!(created.alias.effective(), created.alias.hostname.as_deref());
+    fn the_default_alias_is_the_short_hostname_captured_at_the_time() {
+        with_hostname("Test-Host.example.org", || {
+            let dir = unused_dir();
+            let created = init(InitOptions::new(&dir)).unwrap();
+            assert!(created.alias.enabled);
+            assert_eq!(created.alias.hostname.as_deref(), Some("test-host"));
+            assert_eq!(created.alias.custom, None);
+            assert_eq!(created.alias.effective(), Some("test-host"));
+            assert_eq!(alias(&dir).unwrap(), created.alias);
 
-                let custom = set_alias(&dir, "custom").unwrap();
-                assert_eq!(custom.hostname, created.alias.hostname);
-                assert_eq!(custom.effective(), Some("custom"));
-                // Clearing keeps the captured hostname but stops advertising it.
-                let cleared = clear_alias(&dir).unwrap();
-                assert_eq!(cleared.hostname, created.alias.hostname);
-                assert_eq!(cleared.effective(), None);
-                assert_eq!(reset_alias_to_hostname(&dir).unwrap(), created.alias);
-                fs::remove_dir_all(dir).unwrap();
-            }
-            Err(refused) => {
+            let second = unused_dir();
+            let joined = join(JoinOptions::new(&second, full_invite_token())).unwrap();
+            assert_eq!(joined.alias, created.alias);
+            assert_eq!(alias(&second).unwrap(), created.alias);
+
+            // A custom alias and clearing both keep what was captured.
+            let custom = set_alias(&dir, "custom").unwrap();
+            assert_eq!(custom.hostname.as_deref(), Some("test-host"));
+            assert_eq!(custom.effective(), Some("custom"));
+            let cleared = clear_alias(&dir).unwrap();
+            assert_eq!(cleared.hostname.as_deref(), Some("test-host"));
+            assert_eq!((cleared.enabled, cleared.effective()), (false, None));
+            // Resetting reads the hostname again.
+            let reset = with_hostname("renamed", || reset_alias_to_hostname(&dir).unwrap());
+            assert!(reset.enabled);
+            assert_eq!(reset.hostname.as_deref(), Some("renamed"));
+            assert_eq!(
+                (reset.custom.as_deref(), reset.effective()),
+                (None, Some("renamed"))
+            );
+            assert_eq!(alias(&dir).unwrap(), reset);
+            fs::remove_dir_all(dir).unwrap();
+            fs::remove_dir_all(second).unwrap();
+        });
+    }
+
+    /// What an Android application does. The hostname is not read at all:
+    /// one that would be refused changes nothing.
+    #[test]
+    fn state_is_created_without_a_hostname_alias_when_none_is_asked_for() {
+        for hostname in ["test-host", "not_a_valid_alias"] {
+            with_hostname(hostname, || {
+                let dir = unused_dir();
+                let created = init(init_options(&dir)).unwrap();
+                let second = unused_dir();
+                let joined = join(join_options(&second, &full_invite_token())).unwrap();
+                for (dir, alias_settings) in [(&dir, created.alias), (&second, joined.alias)] {
+                    assert!(!alias_settings.enabled);
+                    assert_eq!(
+                        (&alias_settings.hostname, &alias_settings.custom),
+                        (&None, &None)
+                    );
+                    assert_eq!(alias_settings.effective(), None);
+                    assert_eq!(alias(dir).unwrap(), alias_settings);
+                    assert_eq!(ready(dir).alias, alias_settings);
+                    // The application then names the node itself.
+                    let named = set_alias(dir, "My-Phone").unwrap();
+                    assert_eq!(named.hostname, None);
+                    assert_eq!(named.effective(), Some("my-phone"));
+                    fs::remove_dir_all(dir).unwrap();
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn an_unusable_hostname_is_refused_before_anything_is_committed_or_replaced() {
+        with_hostname("not_a_valid_alias", || {
+            let dir = unused_dir();
+            let token = full_invite_token();
+            let hostname_unusable = |result: Result<StateSummary, SetupError>| {
+                let refused = result.unwrap_err();
                 assert_eq!(
                     refused.kind(),
                     SetupErrorKind::HostnameUnusable,
                     "{refused:#}"
                 );
-                assert!(!dir.exists());
-                let joining = join(JoinOptions::new(&dir, full_invite_token())).unwrap_err();
-                assert_eq!(joining.kind(), SetupErrorKind::HostnameUnusable);
-                assert!(!dir.exists());
-                // The application's way out: capture nothing, then name the node.
-                init(init_options(&dir)).unwrap();
-                let resetting = reset_alias_to_hostname(&dir).unwrap_err();
-                assert_eq!(resetting.kind(), SetupErrorKind::HostnameUnusable);
-                assert_eq!(set_alias(&dir, "named").unwrap().effective(), Some("named"));
-                fs::remove_dir_all(dir).unwrap();
-            }
-        }
+            };
+            hostname_unusable(init(InitOptions::new(&dir)));
+            hostname_unusable(join(JoinOptions::new(&dir, token.as_str())));
+            assert!(!dir.exists());
+            // The token is judged first, and the hostname before the invite's capacity.
+            let malformed = join(JoinOptions::new(&dir, "not an invite")).unwrap_err();
+            assert_eq!(malformed.kind(), SetupErrorKind::InvalidInvite);
+            let mut advertising = JoinOptions::new(&dir, token.as_str());
+            advertising.advertise_self = true;
+            hostname_unusable(join(advertising));
+            assert!(!dir.exists());
+
+            // Replacing existing state is refused before it is replaced.
+            let created = init(init_options(&dir)).unwrap();
+            let named = set_alias(&dir, "named").unwrap();
+            let config = fs::read(dir.join("config.json")).unwrap();
+            let files = fs::read_dir(&dir).unwrap().count();
+            let mut replace = InitOptions::new(&dir);
+            replace.force = true;
+            hostname_unusable(init(replace));
+            let mut rejoin = JoinOptions::new(&dir, token.as_str());
+            rejoin.force = true;
+            hostname_unusable(join(rejoin));
+            let reset = reset_alias_to_hostname(&dir).unwrap_err();
+            assert_eq!(reset.kind(), SetupErrorKind::HostnameUnusable);
+            assert_eq!(fs::read(dir.join("config.json")).unwrap(), config);
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), files);
+            let kept = ready(&dir);
+            assert_eq!((kept.peer, kept.topic), (created.peer, created.topic));
+            assert_eq!(kept.alias, named);
+            fs::remove_dir_all(dir).unwrap();
+        });
+    }
+
+    /// `meshmsg invite` prints the token of state that `meshmsg doctor`
+    /// rejects for no longer being able to advertise into it, and so does
+    /// [`invite`]: the token is still the way into the topic.
+    #[test]
+    fn the_invite_is_readable_from_state_that_cannot_advertise_into_it() {
+        let dir = unused_dir();
+        let token = full_invite_token();
+        join(join_options(&dir, &token)).unwrap();
+        // Fixture: advertising turned on by hand, against a full invite
+        // that does not list this node.
+        let config = fs::read_to_string(dir.join("config.json")).unwrap();
+        assert!(config.contains("\"advertise_self\": false"));
+        let config = config.replace("\"advertise_self\": false", "\"advertise_self\": true");
+        fs::write(dir.join("config.json"), config).unwrap();
+
+        assert!(broken(&dir).contains("cannot advertise self"));
+        assert_eq!(alias(&dir).unwrap_err().kind(), SetupErrorKind::Other);
+        let stored = invite(&dir)
+            .unwrap()
+            .expect("the joined state has an invite");
+        assert_eq!(stored.token, token);
+        assert!(stored.advertises_self && !stored.self_advertised);
+        assert_eq!(
+            stored.bootstrap_peer_count,
+            crate::invite::MAX_BOOTSTRAP_PEERS
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

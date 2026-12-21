@@ -224,7 +224,7 @@ impl ValidAlias {
 
     /// The OS hostname up to its first dot, if that is a valid alias.
     pub(crate) fn from_hostname() -> Result<Self> {
-        let hostname = hostname::get().context("read OS hostname")?;
+        let hostname = os_hostname().context("read OS hostname")?;
         let hostname = hostname
             .to_str()
             .context("OS hostname is not valid UTF-8")?
@@ -233,6 +233,36 @@ impl ValidAlias {
             .context("OS hostname is empty")?;
         Self::parse(hostname).context("OS short hostname is not a valid node alias")
     }
+}
+
+#[cfg(not(test))]
+fn os_hostname() -> std::io::Result<std::ffi::OsString> {
+    hostname::get()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The hostname this test thread sees instead of the machine's.
+    static TEST_HOSTNAME: std::cell::RefCell<Option<std::ffi::OsString>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn os_hostname() -> std::io::Result<std::ffi::OsString> {
+    match TEST_HOSTNAME.with(|hostname| hostname.borrow().clone()) {
+        Some(hostname) => Ok(hostname),
+        None => hostname::get(),
+    }
+}
+
+/// Runs `run` with `hostname` as the OS hostname on this thread, so that a
+/// test of hostname capture does not depend on the machine it runs on.
+#[cfg(test)]
+pub(crate) fn with_hostname<T>(hostname: &str, run: impl FnOnce() -> T) -> T {
+    let previous = TEST_HOSTNAME.with(|slot| slot.replace(Some(hostname.into())));
+    let result = run();
+    TEST_HOSTNAME.with(|slot| *slot.borrow_mut() = previous);
+    result
 }
 
 #[cfg(test)]
