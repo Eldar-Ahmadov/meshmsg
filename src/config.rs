@@ -372,11 +372,13 @@ fn write_generation(dir: &Path, generation: &str, key: &SecretKey) -> Result<()>
 }
 
 fn load_bound_secret(dir: &Path, binding: &IdentityBinding) -> Result<SecretKey> {
-    anyhow::ensure!(
-        binding.version == IDENTITY_VERSION,
-        "unsupported identity binding version {}",
-        binding.version
-    );
+    if binding.version != IDENTITY_VERSION {
+        return Err(PersistentError::unsupported_format_version(
+            "identity binding",
+            binding.version,
+        )
+        .into());
+    }
     let name = generation_name(&binding.generation)?;
     let expected = PublicKey::from_str(&binding.public_key)
         .context("invalid expected public key in config.json")?;

@@ -1,3 +1,4 @@
+use crate::persistent::PersistentError;
 use anyhow::{Context, Result};
 use data_encoding::BASE32_NOPAD;
 use iroh::{EndpointAddr, PublicKey};
@@ -99,11 +100,9 @@ impl FromStr for Invite {
             .context("invalid invite contents or unsupported format")?;
         anyhow::ensure!(remainder.is_empty(), "invite contains trailing data");
         anyhow::ensure!(wire.magic == INVITE_WIRE_MAGIC, "unsupported invite format");
-        anyhow::ensure!(
-            wire.version == INVITE_WIRE_VERSION,
-            "unsupported invite version {}",
-            wire.version
-        );
+        if wire.version != INVITE_WIRE_VERSION {
+            return Err(PersistentError::unsupported_format_version("invite", wire.version).into());
+        }
         let mut invite = wire.invite;
         invite.deduplicate();
         anyhow::ensure!(

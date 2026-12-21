@@ -4,7 +4,7 @@
 //!
 //! A node starts only on a directory that holds an identity and a topic.
 //! [`init`] creates both, [`join`] takes the topic from an invite token, and
-//! [`inspect`] tells an application which of the two, if either, has already
+//! [`inspect`] tells an application whether one of them has already
 //! happened. [`invite`] reads the token to hand to the next peer, and
 //! [`alias`], [`set_alias`], [`clear_alias`] and [`reset_alias_to_hostname`]
 //! manage the name the node advertises.
@@ -26,6 +26,7 @@ use crate::{
     config::{is_not_initialized, state_dir_exists, State, StateAlreadyExists, StateInUse},
     ids::peer_id,
     invite::{configured_details, Invite},
+    persistent::{PersistentError, PersistentErrorKind},
 };
 use iroh::PublicKey;
 use meshmsg_protocol::{PeerId, TopicId};
@@ -244,9 +245,65 @@ pub enum StateStatus {
     /// whether the state lock can be taken, which is to say whether a node
     /// is already running, and whether the attachment store opens.
     Ready(StateSummary),
-    /// State is there but fails those checks, for the reason given. A node
-    /// will not start on it; [`init`] or [`join`] with `force` replaces it.
-    Broken(anyhow::Error),
+    /// Something is there that [`inspect`] could not find ready. `reason`
+    /// says, coarsely, what kind of trouble it is, and `error` what exactly.
+    ///
+    /// Replacing the state, which [`init`] and [`join`] do with `force`,
+    /// is not a repair: it abandons the node's identity for good, and for
+    /// most of what ends up here it is the wrong thing to do or does not
+    /// even work. An application should never replace `Broken` state
+    /// without its user having decided to, knowing that.
+    #[non_exhaustive]
+    Broken {
+        /// What kind of trouble it is.
+        reason: BrokenReason,
+        /// The failed check, with the text `meshmsg doctor` prints for it
+        /// where `doctor` makes the same check.
+        error: anyhow::Error,
+    },
+}
+
+/// What kind of trouble [`StateStatus::Broken`] state is in, as far as
+/// [`inspect`] can tell: enough to choose what to tell the user, not a
+/// diagnosis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum BrokenReason {
+    /// The state has a schema or format version this meshmsg does not
+    /// know: it was written by a newer one, which shares the directory or
+    /// ran on it before. The state is presumably sound and a newer version
+    /// of the application will read it. Replacing it destroys an identity
+    /// that is in use.
+    UnsupportedVersion,
+    /// The state could not be read: an I/O or permission error, or a path
+    /// meshmsg refuses to use, such as a state directory that is a link,
+    /// a file, or another user's. This says nothing about the state, which
+    /// may be intact. The cause may pass by itself or need fixing outside
+    /// the application; replacing the state would mostly fail the same
+    /// way.
+    Inaccessible,
+    /// The state was read and is not sound: a file is truncated, corrupt
+    /// or missing, or the files do not belong together. That last is also
+    /// what another process's forced [`init`] or [`join`] looks like for
+    /// the moment between its two file replacements, so inspect again
+    /// before concluding anything. Everything [`inspect`] cannot attribute
+    /// to another reason is here too, which may include state from a newer
+    /// meshmsg that changed without a version saying so.
+    Invalid,
+}
+
+impl BrokenReason {
+    /// The reason for a failed check of state that was found.
+    fn of(error: &anyhow::Error) -> Self {
+        match error
+            .downcast_ref::<PersistentError>()
+            .map(PersistentError::kind)
+        {
+            Some(PersistentErrorKind::UnsupportedVersion) => Self::UnsupportedVersion,
+            Some(PersistentErrorKind::Io) => Self::Inaccessible,
+            _ => Self::Invalid,
+        }
+    }
 }
 
 /// The situations a setup operation can end in that an application is
@@ -491,18 +548,23 @@ pub fn inspect(state_dir: impl AsRef<Path>) -> StateStatus {
     match state_dir_exists(dir) {
         Ok(true) => {}
         Ok(false) => return StateStatus::Uninitialized,
-        Err(error) => return StateStatus::Broken(error),
+        Err(error) => {
+            return StateStatus::Broken {
+                reason: BrokenReason::Inaccessible,
+                error,
+            }
+        }
     }
-    let state = match State::load(dir) {
-        Ok(state) => state,
+    let checked = State::load(dir).and_then(|state| summarize(dir, state));
+    match checked {
+        Ok(summary) => StateStatus::Ready(summary),
         // Only a genuinely absent directory entry reads as missing: a
         // dangling link does not.
-        Err(error) if is_not_initialized(&error) => return StateStatus::Uninitialized,
-        Err(error) => return StateStatus::Broken(error),
-    };
-    match summarize(dir, state) {
-        Ok(summary) => StateStatus::Ready(summary),
-        Err(error) => StateStatus::Broken(error),
+        Err(error) if is_not_initialized(&error) => StateStatus::Uninitialized,
+        Err(error) => StateStatus::Broken {
+            reason: BrokenReason::of(&error),
+            error,
+        },
     }
 }
 
@@ -569,9 +631,10 @@ mod tests {
         }
     }
 
-    fn broken(dir: &Path) -> String {
+    /// Why `dir` is broken: the reason and the failed check's full text.
+    fn broken(dir: &Path) -> (BrokenReason, String) {
         match inspect(dir) {
-            StateStatus::Broken(error) => format!("{error:#}"),
+            StateStatus::Broken { reason, error } => (reason, format!("{error:#}")),
             other => panic!("expected broken state, got {other:?}"),
         }
     }
@@ -1002,7 +1065,9 @@ mod tests {
         let config = config.replace("\"advertise_self\": false", "\"advertise_self\": true");
         fs::write(dir.join("config.json"), config).unwrap();
 
-        assert!(broken(&dir).contains("cannot advertise self"));
+        let (reason, check) = broken(&dir);
+        assert_eq!(reason, BrokenReason::Invalid);
+        assert!(check.contains("cannot advertise self"), "{check}");
         assert_eq!(alias(&dir).unwrap_err().kind(), SetupErrorKind::Other);
         let stored = invite(&dir)
             .unwrap()
@@ -1026,12 +1091,12 @@ mod tests {
         // The alias selection is part of the state a node needs.
         init(init_options(&dir)).unwrap();
         fs::remove_file(dir.join("alias.json")).unwrap();
-        assert!(broken(&dir).contains("alias.json is missing"));
+        assert!(broken(&dir).1.contains("alias.json is missing"));
         assert!(start_offline(NodeOptions::new(&dir)).await.is_err());
 
         // Broken state is still state: only an explicit replacement removes it.
         fs::write(dir.join("config.json"), b"{\"schema_version\":1").unwrap();
-        assert!(broken(&dir).contains("could not parse config.json"));
+        assert!(broken(&dir).1.contains("could not parse config.json"));
         assert!(start_offline(NodeOptions::new(&dir)).await.is_err());
         let kept = init(init_options(&dir)).unwrap_err();
         assert_eq!(kept.kind(), SetupErrorKind::AlreadyInitialized);
@@ -1045,7 +1110,7 @@ mod tests {
         {
             fs::remove_file(dir.join("config.json")).unwrap();
             std::os::unix::fs::symlink(dir.join("nowhere"), dir.join("config.json")).unwrap();
-            assert!(broken(&dir).contains("could not read config.json"));
+            assert!(broken(&dir).1.contains("could not read config.json"));
             let kept = init(init_options(&dir)).unwrap_err();
             assert_eq!(kept.kind(), SetupErrorKind::AlreadyInitialized);
         }
@@ -1063,7 +1128,11 @@ mod tests {
         // A regular file where the directory should be.
         let file = unused_dir();
         fs::write(&file, b"").unwrap();
-        assert_eq!(broken(&file), "state path is not a directory");
+        let not_a_directory = (
+            BrokenReason::Inaccessible,
+            "state path is not a directory".to_owned(),
+        );
+        assert_eq!(broken(&file), not_a_directory);
         assert!(init(init_options(&file)).is_err());
         assert!(start_offline(NodeOptions::new(&file)).await.is_err());
         fs::remove_file(file).unwrap();
@@ -1080,13 +1149,13 @@ mod tests {
             assert_eq!(format!("{written:#}"), "state path is not a directory");
             let started = start_offline(NodeOptions::new(&link)).await.unwrap_err();
             assert_eq!(format!("{started:#}"), "state path is not a directory");
-            assert_eq!(broken(&link), "state path is not a directory");
+            assert_eq!(broken(&link), not_a_directory);
             fs::remove_file(link).unwrap();
 
             // A link to nothing is an entry, not an absent directory.
             let dangling = unused_dir();
             symlink(unused_dir(), &dangling).unwrap();
-            assert_eq!(broken(&dangling), "state path is not a directory");
+            assert_eq!(broken(&dangling), not_a_directory);
             assert!(init(init_options(&dangling)).is_err());
             fs::remove_file(dangling).unwrap();
 
@@ -1094,12 +1163,129 @@ mod tests {
             if fs::metadata("/").unwrap().uid() != fs::metadata(&real).unwrap().uid() {
                 assert_eq!(
                     broken(Path::new("/")),
-                    "state directory is not owned by the current user"
+                    (
+                        BrokenReason::Inaccessible,
+                        "state directory is not owned by the current user".to_owned()
+                    )
                 );
             }
         }
         assert_eq!(ready(&real), created);
         fs::remove_dir_all(real).unwrap();
+    }
+
+    /// Sound state from `join`, then `damage` done to its files.
+    fn damaged(damage: impl FnOnce(&Path)) -> (BrokenReason, String) {
+        let dir = unused_dir();
+        join(join_options(&dir, &full_invite_token())).unwrap();
+        damage(&dir);
+        let found = broken(&dir);
+        // Whatever is wrong, it is state: nothing replaces it unasked.
+        let kept = init(init_options(&dir)).unwrap_err();
+        assert_eq!(kept.kind(), SetupErrorKind::AlreadyInitialized);
+        assert_eq!(broken(&dir), found);
+        fs::remove_dir_all(dir).unwrap();
+        found
+    }
+
+    /// Replaces the one occurrence of `from` in a state file.
+    fn edit(dir: &Path, file: &str, from: &str, to: &str) {
+        let path = dir.join(file);
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches(from).count(), 1, "{from:?} in {text}");
+        fs::write(path, text.replace(from, to)).unwrap();
+    }
+
+    fn stored_token(dir: &Path) -> String {
+        invite(dir).unwrap().unwrap().token
+    }
+
+    #[test]
+    fn broken_state_from_a_newer_version_is_told_from_damaged_state() {
+        // Each of the four versions a newer meshmsg could have raised.
+        let newer = [
+            damaged(|dir| {
+                edit(
+                    dir,
+                    "config.json",
+                    "\"schema_version\": 1",
+                    "\"schema_version\": 2",
+                )
+            }),
+            damaged(|dir| edit(dir, "config.json", "\"version\": 1", "\"version\": 2")),
+            damaged(|dir| edit(dir, "alias.json", "\"version\": 1", "\"version\": 2")),
+            damaged(|dir| {
+                // The stored invite, with the version byte after its
+                // twelve-byte format tag raised.
+                let token = stored_token(dir);
+                let mut wire = data_encoding::BASE32_NOPAD
+                    .decode(token.to_ascii_uppercase().as_bytes())
+                    .unwrap();
+                wire[12] += 1;
+                let newer = data_encoding::BASE32_NOPAD
+                    .encode(&wire)
+                    .to_ascii_lowercase();
+                edit(dir, "config.json", &token, &newer);
+            }),
+        ];
+        let checks = [
+            "unsupported config.json schema version 2",
+            "unsupported identity binding version 2",
+            "unsupported alias configuration schema version 2",
+            "invalid invite in state: unsupported invite version 2",
+        ];
+        for ((reason, check), expected) in newer.into_iter().zip(checks) {
+            assert_eq!(
+                (reason, check.as_str()),
+                (BrokenReason::UnsupportedVersion, expected)
+            );
+        }
+
+        // Files that are damaged, missing, or do not belong together.
+        let invalid = [
+            damaged(|dir| fs::write(dir.join("config.json"), b"{\"schema_version\":1").unwrap()),
+            damaged(|dir| fs::write(dir.join("alias.json"), b"").unwrap()),
+            damaged(|dir| fs::remove_file(dir.join("alias.json")).unwrap()),
+            damaged(|dir| {
+                let token = stored_token(dir);
+                edit(dir, "config.json", &token, "aaaa");
+            }),
+            damaged(|dir| {
+                for entry in fs::read_dir(dir).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.extension().is_some_and(|extension| extension == "key") {
+                        fs::remove_file(path).unwrap();
+                    }
+                }
+            }),
+            // A forced replacement by another process, seen between its
+            // commit of config.json and its commit of alias.json.
+            damaged(|dir| {
+                let alias_before = fs::read(dir.join("alias.json")).unwrap();
+                let mut replace = init_options(dir);
+                replace.force = true;
+                init(replace).unwrap();
+                fs::write(dir.join("alias.json"), alias_before).unwrap();
+            }),
+        ];
+        for (reason, check) in &invalid {
+            assert_eq!(*reason, BrokenReason::Invalid, "{check}");
+        }
+        assert_eq!(
+            invalid[5].1,
+            "alias configuration does not match the selected identity"
+        );
+
+        // A state file that cannot be read says nothing about the state.
+        #[cfg(unix)]
+        {
+            let (reason, check) = damaged(|dir| {
+                let config = dir.join("config.json");
+                fs::rename(&config, dir.join("config.json.real")).unwrap();
+                std::os::unix::fs::symlink(dir.join("config.json.real"), config).unwrap();
+            });
+            assert_eq!(reason, BrokenReason::Inaccessible, "{check}");
+        }
     }
 
     #[test]

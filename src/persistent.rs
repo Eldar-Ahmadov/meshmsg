@@ -107,6 +107,13 @@ impl PersistentError {
         Self::new(PersistentErrorKind::UnsupportedVersion, label)
             .with_detail(format!("schema version {version}"))
     }
+
+    /// An unknown version of something inside a file that carries a version
+    /// of its own, apart from the file's schema version.
+    pub(crate) fn unsupported_format_version(label: &'static str, version: u8) -> Self {
+        Self::new(PersistentErrorKind::UnsupportedVersion, label)
+            .with_detail(format!("version {version}"))
+    }
 }
 
 impl fmt::Display for PersistentError {
