@@ -36,7 +36,7 @@ impl AliasConfig {
     /// Capture and validate before a potentially destructive `--force` state replacement.
     pub(crate) fn prepare(enabled: bool) -> Result<Self> {
         let hostname = if enabled {
-            Some(short_hostname()?)
+            Some(ValidAlias::from_hostname()?.0)
         } else {
             None
         };
@@ -142,12 +142,11 @@ impl AliasConfig {
         Ok(config)
     }
 
-    /// Sets and enables `alias`, which the caller got from [`normalize_alias`]
-    /// before any state was touched.
-    pub(crate) fn set(dir: &Path, alias: String) -> Result<Self> {
-        debug_assert!(validate_alias(&alias).is_ok());
+    /// Sets and enables `alias`. The caller validates it, by making the
+    /// [`ValidAlias`], before any state is touched.
+    pub(crate) fn set(dir: &Path, alias: ValidAlias) -> Result<Self> {
         Self::mutate(dir, move |config| {
-            config.alias = Some(alias);
+            config.alias = Some(alias.0);
             config.enabled = true;
             Ok(())
         })
@@ -163,12 +162,11 @@ impl AliasConfig {
         })
     }
 
-    /// Captures and enables `hostname`, which the caller got from
-    /// [`short_hostname`] before any state was touched.
-    pub(crate) fn reset_hostname(dir: &Path, hostname: String) -> Result<Self> {
-        debug_assert!(validate_alias(&hostname).is_ok());
+    /// Captures and enables `hostname`. The caller reads it, with
+    /// [`ValidAlias::from_hostname`], before any state is touched.
+    pub(crate) fn reset_hostname(dir: &Path, hostname: ValidAlias) -> Result<Self> {
         Self::mutate(dir, move |config| {
-            config.hostname = Some(hostname);
+            config.hostname = Some(hostname.0);
             config.alias = None;
             config.enabled = true;
             Ok(())
@@ -213,16 +211,28 @@ pub(crate) fn validate_alias(value: &str) -> Result<()> {
     Ok(())
 }
 
-/// The OS hostname up to its first dot, as a valid alias.
-pub(crate) fn short_hostname() -> Result<String> {
-    let hostname = hostname::get().context("read OS hostname")?;
-    let hostname = hostname
-        .to_str()
-        .context("OS hostname is not valid UTF-8")?
-        .split('.')
-        .next()
-        .context("OS hostname is empty")?;
-    normalize_alias(hostname).context("OS short hostname is not a valid node alias")
+/// An alias that [`validate_alias`] accepts. Only the two constructors
+/// below make one, so alias state can be written only from checked input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ValidAlias(String);
+
+impl ValidAlias {
+    /// `value`, lowercased, if that is a valid alias.
+    pub(crate) fn parse(value: &str) -> Result<Self> {
+        normalize_alias(value).map(Self)
+    }
+
+    /// The OS hostname up to its first dot, if that is a valid alias.
+    pub(crate) fn from_hostname() -> Result<Self> {
+        let hostname = hostname::get().context("read OS hostname")?;
+        let hostname = hostname
+            .to_str()
+            .context("OS hostname is not valid UTF-8")?
+            .split('.')
+            .next()
+            .context("OS hostname is empty")?;
+        Self::parse(hostname).context("OS short hostname is not a valid node alias")
+    }
 }
 
 #[cfg(test)]
@@ -259,7 +269,7 @@ mod tests {
         };
         state.save_new_with_alias(&dir, false, &mut alias).unwrap();
 
-        let set = AliasConfig::set(&dir, normalize_alias("My-Node").unwrap()).unwrap();
+        let set = AliasConfig::set(&dir, ValidAlias::parse("My-Node").unwrap()).unwrap();
         assert_eq!(set.effective(), Some("my-node"));
         let cleared = AliasConfig::clear(&dir).unwrap();
         assert_eq!(cleared.hostname(), Some("captured-host"));

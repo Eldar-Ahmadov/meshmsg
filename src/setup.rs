@@ -22,7 +22,7 @@
 //! stopped and applies from its next start.
 
 use crate::{
-    alias::{normalize_alias, short_hostname, AliasConfig},
+    alias::{AliasConfig, ValidAlias},
     config::{State, StateAlreadyExists, StateInUse},
     ids::peer_id,
     invite::{configured_details, Invite},
@@ -430,7 +430,7 @@ pub fn alias(state_dir: impl AsRef<Path>) -> Result<AliasSettings, SetupError> {
 /// Fails with [`SetupErrorKind::InvalidAlias`] or
 /// [`SetupErrorKind::StateInUse`] in the situations those describe.
 pub fn set_alias(state_dir: impl AsRef<Path>, alias: &str) -> Result<AliasSettings, SetupError> {
-    let alias = normalize_alias(alias)
+    let alias = ValidAlias::parse(alias)
         .map_err(|error| SetupError::new(SetupErrorKind::InvalidAlias, error))?;
     changed_alias(AliasConfig::set(state_dir.as_ref(), alias))
 }
@@ -450,7 +450,7 @@ pub fn clear_alias(state_dir: impl AsRef<Path>) -> Result<AliasSettings, SetupEr
 /// Fails with [`SetupErrorKind::HostnameUnusable`] or
 /// [`SetupErrorKind::StateInUse`] in the situations those describe.
 pub fn reset_alias_to_hostname(state_dir: impl AsRef<Path>) -> Result<AliasSettings, SetupError> {
-    let hostname = short_hostname()
+    let hostname = ValidAlias::from_hostname()
         .map_err(|error| SetupError::new(SetupErrorKind::HostnameUnusable, error))?;
     changed_alias(AliasConfig::reset_hostname(state_dir.as_ref(), hostname))
 }
