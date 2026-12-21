@@ -58,7 +58,7 @@ inventory also includes CLI errors, streaming-send framing/failure/interruption
 checks against fake local IPC, peer directory, attachments, direct messages,
 idempotency, restart of a sole bootstrap peer with its refused self-join, and a
 generated-archive/mock-download installer test. The current per-command budgets
-total 4,280 seconds (71 minutes 20 seconds).
+total 4,880 seconds (81 minutes 20 seconds).
 The workflow allows 130 minutes,
 including setup/build/cleanup, while the driver rejects an inventory above its
 115-minute command budget.

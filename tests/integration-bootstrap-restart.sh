@@ -1,16 +1,21 @@
 #!/usr/bin/env bash
 # A bootstrap node whose invite lists only itself is restarted while the peers
-# it bootstrapped keep running. They must dial it again on their own, without
-# being restarted, so that it gets its peers back. Then `join --force` with the
-# node's own invite must be refused without touching its state.
+# it bootstrapped keep running: first killed with SIGKILL and started again at
+# once, then stopped and started. Each time it must end up online with both
+# peers, and they with it, without restarting them. Then `join --force` with
+# the node's own invite must be refused without touching its state.
 set -euo pipefail
 
 BIN=${1:-target/debug/meshmsg}
 BIN=$(realpath "$BIN")
 ROOT=$(mktemp -d "${TMPDIR:-/tmp}/meshmsg-bootstrap-restart.XXXXXX")
-# The peers re-dial a bootstrap node 65 s after they last heard its presence,
-# which it announces every 30 s, on a 5 s tick. Allow for a slow relay on top.
-RECONNECT_DEADLINE=${MESHMSG_RECONNECT_DEADLINE:-120}
+# After a SIGKILL the peers may hold the dead node in their Gossip views until
+# its connections time out, about 30 to 100 s, and they re-dial it 65 to 75 s
+# after they last heard its presence. Measured: 45 to 115 s.
+RECONNECT_DEADLINE=${MESHMSG_RECONNECT_DEADLINE:-180}
+# Deadlines below add up to at most 3 * 80 (startup) + 120 (mesh)
+# + 2 * (30 (stop) + 80 (startup) + 180 (reconnect) + 60 (peers)) + 30 (stop)
+# = 1090 s, within the 1200 s budget in linux-integration-inventory.tsv.
 declare -A PIDS=()
 unset MESHMSG_STATE_DIR
 
@@ -20,13 +25,38 @@ cleanup() {
     "$BIN" --state-dir "$ROOT/$node" stop >/dev/null 2>&1
   done
   sleep 0.2
-  for pid in "${PIDS[@]}"; do kill "$pid" >/dev/null 2>&1; done
+  for pid in "${PIDS[@]}"; do pkill -P "$pid" >/dev/null 2>&1; kill "$pid" >/dev/null 2>&1; done
   for pid in "${PIDS[@]}"; do wait "$pid" >/dev/null 2>&1; done
   if [[ ${KEEP_MESHMSG_TEST_STATE:-0} != 1 ]]; then rm -rf "$ROOT"; else echo "kept test state: $ROOT"; fi
 }
 trap cleanup EXIT INT TERM
 
-fail() { echo "integration failure: $* (artifacts: $ROOT)" >&2; exit 1; }
+brief() {
+  "$BIN" --state-dir "$ROOT/$1" --json status 2>&1 | python3 -c '
+import json, sys
+try:
+    v = json.load(sys.stdin)
+    print("endpoint_online=%s topic_joined=%s neighbors=%s" % (v["endpoint_online"], v["topic_joined"], v["neighbors"]))
+except Exception:
+    print("no status")
+'
+}
+# The state is removed on exit unless KEEP_MESHMSG_TEST_STATE=1, so a failure
+# prints what explains it first.
+fail() {
+  echo "integration failure: $*" >&2
+  for node in a b c; do
+    echo "--- $node: $(brief "$node")" >&2
+    echo "--- $node stderr:" >&2
+    tail -n 5 "$ROOT/$node.daemon.err" >&2 2>/dev/null || true
+  done
+  if [[ ${KEEP_MESHMSG_TEST_STATE:-0} == 1 ]]; then
+    echo "artifacts: $ROOT" >&2
+  else
+    echo "rerun with KEEP_MESHMSG_TEST_STATE=1 to keep the state and logs" >&2
+  fi
+  exit 1
+}
 wait_for() {
   local seconds=$1 description=$2; shift 2
   local end=$((SECONDS + seconds))
@@ -52,16 +82,39 @@ assert sorted(peer["public_key"] for peer in value["peers"]) == sorted(sys.argv[
 }
 start_node() {
   local node=$1
-  timeout 900 "$BIN" --state-dir "$ROOT/$node" daemon >"$ROOT/$node.daemon.log" 2>>"$ROOT/$node.daemon.err" &
+  timeout 1200 "$BIN" --state-dir "$ROOT/$node" daemon >"$ROOT/$node.daemon.log" 2>>"$ROOT/$node.daemon.err" &
   PIDS[$node]=$!
   # Startup allows 45 s to join the topic and 30 s for the endpoint to go online.
   wait_for 80 "$node daemon" status_ok "$node"
 }
+exited() { ! kill -0 "$1" 2>/dev/null; }
 stop_node() {
   local node=$1
   "$BIN" --state-dir "$ROOT/$node" --json stop | grep -q '"type":"stopping"'
+  wait_for 30 "$node daemon to exit" exited "${PIDS[$node]}"
   wait "${PIDS[$node]}" || true
   unset 'PIDS[$node]'
+}
+# SIGKILL the daemon itself, not the `timeout` that runs it.
+kill_node() {
+  local node=$1 daemon
+  daemon=$(pgrep -P "${PIDS[$node]}") || fail "no $node daemon process to kill"
+  kill -KILL "$daemon"
+  wait "${PIDS[$node]}" 2>/dev/null || true
+  unset 'PIDS[$node]'
+}
+# Restart a with $1 (kill_node or stop_node); b and c keep running.
+restart_bootstrap() {
+  local how=$1 restarted
+  "$how" a
+  start_node a
+  restarted=$SECONDS
+  wait_for "$RECONNECT_DEADLINE" "the bootstrap node to be online after $how" online a
+  echo "after $how: the bootstrap node is online in $((SECONDS - restarted))s"
+  wait_for "$((RECONNECT_DEADLINE - (SECONDS - restarted)))" "the bootstrap node to see its peers after $how" sees a "$B" "$C"
+  echo "after $how: the bootstrap node sees both peers in $((SECONDS - restarted))s"
+  wait_for 60 "b to see the bootstrap node after $how" sees b "$A" "$C"
+  wait_for 60 "c to see the bootstrap node after $how" sees c "$A" "$B"
 }
 # The files that make up a node's identity and topic, byte for byte.
 state_digest() {
@@ -82,16 +135,10 @@ wait_for 120 "a to see b and c" sees a "$B" "$C"
 wait_for 120 "b to see a and c" sees b "$A" "$C"
 wait_for 120 "c to see a and b" sees c "$A" "$B"
 
-# Restart the bootstrap node; b and c keep running.
-stop_node a
-start_node a
-restarted=$SECONDS
-wait_for "$RECONNECT_DEADLINE" "the restarted bootstrap node to be online" online a
-echo "restarted bootstrap node is online after $((SECONDS - restarted))s"
-wait_for "$((RECONNECT_DEADLINE - (SECONDS - restarted)))" "the restarted bootstrap node to see its peers" sees a "$B" "$C"
-echo "restarted bootstrap node sees both peers after $((SECONDS - restarted))s"
-wait_for 60 "b to see the restarted a" sees b "$A" "$C"
-wait_for 60 "c to see the restarted a" sees c "$A" "$B"
+# A killed node leaves its peers holding dead connections, which delay their
+# re-dials; a stopped one closes them.
+restart_bootstrap kill_node
+restart_bootstrap stop_node
 # Re-dialing writes nothing: each daemon's stderr holds its startup line only.
 for node in a b c; do
   if grep -v '^daemon running as ' "$ROOT/$node.daemon.err"; then
@@ -119,4 +166,4 @@ fi
 grep -q 'state already exists (use --force to replace it)' "$ROOT/own-join-unforced.err" \
   || fail "join without --force changed its refusal: $(cat "$ROOT/own-join-unforced.err")"
 
-echo "PASS: a restarted single-bootstrap node is re-dialed by running peers, and join --force with a node's own invite is refused without changing its state"
+echo "PASS: a sole bootstrap node killed or stopped and restarted gets both peers back without their restart, and join --force with its own invite is refused without changing its state"
