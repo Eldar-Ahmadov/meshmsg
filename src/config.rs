@@ -1,7 +1,7 @@
 use crate::{
     alias::AliasConfig,
     invite::Invite,
-    persistent::{self, PersistentError},
+    persistent::{self, PersistentError, PersistentErrorKind},
 };
 use anyhow::{Context, Result};
 use data_encoding::HEXLOWER;
@@ -44,7 +44,7 @@ impl StateLock {
             let lock_contended = error.kind() == std::io::ErrorKind::WouldBlock
                 || (cfg!(windows) && error.raw_os_error() == Some(33));
             if lock_contended {
-                anyhow::anyhow!("state is in use by a running meshmsg daemon")
+                anyhow::Error::new(StateInUse)
             } else {
                 anyhow::Error::new(error).context("lock meshmsg state")
             }
@@ -62,26 +62,91 @@ impl Drop for StateLock {
     }
 }
 
+/// A running node holds the state lock. Typed so that callers can recognize
+/// it; it prints the text this failure has always had.
+#[derive(Debug)]
+pub(crate) struct StateInUse;
+
+impl std::fmt::Display for StateInUse {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "state is in use by a running meshmsg daemon")
+    }
+}
+
+impl std::error::Error for StateInUse {}
+
+/// Whether `error`, from loading state, says that none has been committed:
+/// config.json does not exist. Only a genuinely absent directory entry reads
+/// as missing, and a missing identity or alias file has a label of its own.
+pub(crate) fn is_not_initialized(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<PersistentError>()
+        .is_some_and(|error| {
+            error.kind() == PersistentErrorKind::Missing && error.label() == CONFIG_NAME
+        })
+}
+
 pub fn prepare_state_dir(dir: &Path) -> Result<()> {
     fs::create_dir_all(dir).context("create state directory")?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::os::unix::fs::PermissionsExt;
         let metadata = fs::symlink_metadata(dir).context("inspect state directory")?;
-        anyhow::ensure!(
-            metadata.file_type().is_dir(),
-            "state path is not a directory"
-        );
-        // SAFETY: geteuid has no preconditions and only reads process credentials.
-        let effective_uid = unsafe { libc::geteuid() };
-        anyhow::ensure!(
-            metadata.uid() == effective_uid,
-            "state directory is not owned by the current user"
-        );
+        ensure_own_directory(&metadata)?;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
             .context("restrict state directory permissions")?;
     }
     Ok(())
+}
+
+/// What the state path itself has to be, given the metadata of the entry
+/// there, not of what a link there leads to.
+#[cfg(unix)]
+fn ensure_own_directory(metadata: &fs::Metadata) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    anyhow::ensure!(
+        metadata.file_type().is_dir(),
+        "state path is not a directory"
+    );
+    // SAFETY: geteuid has no preconditions and only reads process credentials.
+    let effective_uid = unsafe { libc::geteuid() };
+    anyhow::ensure!(
+        metadata.uid() == effective_uid,
+        "state directory is not owned by the current user"
+    );
+    Ok(())
+}
+
+/// Whether anything exists at `dir`, failing if what exists is not a
+/// directory [`prepare_state_dir`] accepts. This is that function for a
+/// caller that may only look: nothing is created and no permissions change.
+pub(crate) fn state_dir_exists(dir: &Path) -> Result<bool> {
+    // The entry itself, not what a link there leads to: a link that leads
+    // nowhere is still an entry, and no directory can be created in its
+    // place.
+    let entry = match fs::symlink_metadata(dir) {
+        Ok(entry) => entry,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(anyhow::Error::new(error).context("inspect state directory")),
+    };
+    #[cfg(unix)]
+    ensure_own_directory(&entry)?;
+    // Elsewhere `prepare_state_dir` only requires that creating the
+    // directory succeeds. Over an existing entry it does if the entry is a
+    // directory or a link that leads to one.
+    #[cfg(not(unix))]
+    match fs::metadata(dir) {
+        Ok(target) => anyhow::ensure!(target.is_dir(), "state path is not a directory"),
+        Err(error) if entry.file_type().is_symlink() => {
+            return Err(
+                anyhow::Error::new(error).context("state path is a link that cannot be followed")
+            )
+        }
+        // The entry went away between the two looks.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(anyhow::Error::new(error).context("inspect state directory")),
+    }
+    Ok(true)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -205,31 +270,36 @@ impl State {
     /// Current state is immutable while the daemon runs and can be diagnosed lock-free.
     pub fn load_for_doctor(dir: &Path) -> Result<(Self, SecretKey)> {
         let state = Self::load(dir)?;
-        let secret = load_bound_secret(
+        let secret = state.load_identity(dir)?;
+        Ok((state, secret))
+    }
+
+    /// The identity this state selects, for a state that `load` returned.
+    pub fn load_identity(&self, dir: &Path) -> Result<SecretKey> {
+        load_bound_secret(
             dir,
-            state
-                .identity
+            self.identity
                 .as_ref()
                 .context("identity binding missing from config.json")?,
-        )?;
-        Ok((state, secret))
+        )
     }
 
     /// Test helper for committing state without alias metadata.
     #[cfg(test)]
-    pub fn save_new(&self, dir: &Path, force: bool) -> Result<String> {
+    pub fn save_new(&self, dir: &Path, force: bool) -> Result<PublicKey> {
         self.save_new_inner(dir, force, None)
     }
 
     /// Commit identity/state and its separately stored alias selection under
     /// one state lock. alias.json is identity-bound, so a crash between the two
     /// atomic renames fails closed instead of reusing a stale enabled alias.
+    /// Returns the public key of the identity it generated.
     pub fn save_new_with_alias(
         &self,
         dir: &Path,
         force: bool,
         alias: &mut AliasConfig,
-    ) -> Result<String> {
+    ) -> Result<PublicKey> {
         self.save_new_inner(dir, force, Some(alias))
     }
 
@@ -238,18 +308,18 @@ impl State {
         dir: &Path,
         force: bool,
         alias: Option<&mut AliasConfig>,
-    ) -> Result<String> {
+    ) -> Result<PublicKey> {
         let lock = StateLock::acquire(dir)?;
         let secret = SecretKey::generate();
         let generation = new_generation();
         write_generation(dir, &generation, &secret)?;
         fault("after_identity_install")?;
-        let public_key = secret.public().to_string();
+        let public_key = secret.public();
         let mut committed = self.clone();
         committed.identity = Some(IdentityBinding {
             version: IDENTITY_VERSION,
             generation,
-            public_key: public_key.clone(),
+            public_key: public_key.to_string(),
         });
         if force {
             committed.save(dir, &lock)?;
@@ -258,7 +328,7 @@ impl State {
             atomic_write_new(dir, CONFIG_NAME, &encoded, 0o600)?;
         }
         if let Some(alias) = alias {
-            alias.bind_identity(secret.public());
+            alias.bind_identity(public_key);
             alias.install_locked(dir, &lock)?;
         }
         Ok(public_key)
@@ -312,11 +382,13 @@ fn write_generation(dir: &Path, generation: &str, key: &SecretKey) -> Result<()>
 }
 
 fn load_bound_secret(dir: &Path, binding: &IdentityBinding) -> Result<SecretKey> {
-    anyhow::ensure!(
-        binding.version == IDENTITY_VERSION,
-        "unsupported identity binding version {}",
-        binding.version
-    );
+    if binding.version != IDENTITY_VERSION {
+        return Err(PersistentError::unsupported_format_version(
+            "identity binding",
+            binding.version,
+        )
+        .into());
+    }
     let name = generation_name(&binding.generation)?;
     let expected = PublicKey::from_str(&binding.public_key)
         .context("invalid expected public key in config.json")?;
@@ -341,10 +413,11 @@ fn read_secret(path: &Path) -> Result<SecretKey> {
     Ok(SecretKey::from_bytes(&bytes))
 }
 
+/// Committed state is already there and replacing it was not requested.
 #[derive(Debug)]
-struct NoReplaceCollision;
+pub(crate) struct StateAlreadyExists;
 
-impl std::fmt::Display for NoReplaceCollision {
+impl std::fmt::Display for StateAlreadyExists {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             formatter,
@@ -353,7 +426,7 @@ impl std::fmt::Display for NoReplaceCollision {
     }
 }
 
-impl std::error::Error for NoReplaceCollision {}
+impl std::error::Error for StateAlreadyExists {}
 
 /// Decides, per named fault boundary, what happens there to a state commit.
 #[cfg(test)]
@@ -422,7 +495,7 @@ fn atomic_install(
                 if error.kind() == std::io::ErrorKind::AlreadyExists
                     || fs::symlink_metadata(&destination).is_ok()
                 {
-                    return Err(NoReplaceCollision.into());
+                    return Err(StateAlreadyExists.into());
                 }
                 return Err(error.into());
             }
@@ -591,7 +664,7 @@ mod tests {
         let (loaded, secret) = load_bundle(&dir).unwrap();
         assert_ne!(replacement_peer, original_peer);
         assert_eq!(loaded.topic, replacement.topic);
-        assert_eq!(secret.public().to_string(), replacement_peer);
+        assert_eq!(secret.public(), replacement_peer);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -763,7 +836,7 @@ mod tests {
 
         assert!(error.to_string().contains("injected failure"));
         assert_eq!(loaded.topic, old.topic);
-        assert_eq!(secret.public().to_string(), old_peer);
+        assert_eq!(secret.public(), old_peer);
         fs::remove_dir_all(dir).unwrap();
     }
 

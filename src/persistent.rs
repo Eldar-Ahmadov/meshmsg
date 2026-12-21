@@ -89,6 +89,11 @@ impl PersistentError {
         self.kind
     }
 
+    /// Which piece of state failed, as its reader named it.
+    pub(crate) fn label(&self) -> &'static str {
+        self.label
+    }
+
     pub(crate) fn too_large(label: &'static str, limit: usize) -> Self {
         Self::new(PersistentErrorKind::TooLarge, label)
             .with_detail(format!("maximum {limit} bytes"))
@@ -101,6 +106,13 @@ impl PersistentError {
     pub(crate) fn unsupported_version(label: &'static str, version: u64) -> Self {
         Self::new(PersistentErrorKind::UnsupportedVersion, label)
             .with_detail(format!("schema version {version}"))
+    }
+
+    /// An unknown version of something inside a file that carries a version
+    /// of its own, apart from the file's schema version.
+    pub(crate) fn unsupported_format_version(label: &'static str, version: u8) -> Self {
+        Self::new(PersistentErrorKind::UnsupportedVersion, label)
+            .with_detail(format!("version {version}"))
     }
 }
 

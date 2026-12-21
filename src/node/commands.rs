@@ -22,6 +22,11 @@ pub(crate) enum DaemonCommand {
         request: Request,
         reply: oneshot::Sender<Response>,
     },
+    /// An in-process subscription (`Node::subscribe`). Its starting state is
+    /// built by the loop, which owns the directory it snapshots.
+    Subscribe {
+        reply: oneshot::Sender<super::Subscription>,
+    },
     Stop,
 }
 
@@ -427,14 +432,16 @@ mod tests {
             server,
             LocalClientSession {
                 commands,
-                events: daemon.event_tx.subscribe(),
-                connected: meshmsg_protocol::Event::Connected(meshmsg_protocol::Connected {
-                    peer: daemon.peer,
-                    endpoint_online: true,
-                    topic_joined: true,
-                    alias: None,
-                }),
-                startup_peers: None,
+                subscription: crate::node::Subscription::new(
+                    meshmsg_protocol::Event::Connected(meshmsg_protocol::Connected {
+                        peer: daemon.peer,
+                        endpoint_online: true,
+                        topic_joined: true,
+                        alias: None,
+                    }),
+                    None,
+                    daemon.event_tx.subscribe(),
+                ),
             },
             LocalIpcTimeouts::default(),
         ));

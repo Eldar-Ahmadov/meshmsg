@@ -1,3 +1,13 @@
+//! meshmsg: small peer-to-peer messaging and file sharing built on iroh.
+//!
+//! Besides the `meshmsg` command line ([`entry`]), the library exposes the
+//! node itself for applications that embed it in-process: initialize a
+//! state directory or join it to a topic with [`setup`], start a [`Node`]
+//! on it with [`NodeOptions`] (a failed start is classified by
+//! [`StartFailure`]), send it [`protocol::Request`]s, and read its
+//! [`protocol::Event`]s from a [`Subscription`]. The request, response and
+//! event types are the local IPC protocol's, re-exported as [`protocol`].
+
 mod agent_skill;
 mod alias;
 mod attachment;
@@ -6,6 +16,7 @@ mod client_commands;
 mod clock;
 mod config;
 mod contracts;
+mod daemon;
 mod direct;
 mod direct_replay;
 mod gossip;
@@ -18,13 +29,14 @@ mod node;
 mod output;
 mod persistent;
 mod presence;
+pub mod setup;
 
-use alias::AliasConfig;
+pub use meshmsg_protocol as protocol;
+pub use node::{Node, NodeOptions, StartFailure, Subscription};
+
 use anyhow::{Context, Result};
 use clap::Parser;
 use cli::{AliasCommand, Cli, Command, OffersCommand, SkillCommand};
-use config::State;
-use invite::Invite;
 use std::process::ExitCode;
 
 fn json_mode_requested(arguments: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
@@ -92,19 +104,11 @@ async fn run(cli: Cli) -> Result<()> {
     let dir = cli.state_dir();
     match cli.command {
         Command::Init { force, no_alias } => {
-            let mut alias = AliasConfig::prepare(!no_alias)?;
-            let state = State::new_topic();
-            let peer = state.save_new_with_alias(&dir, force, &mut alias)?;
-            cli::print_result(
-                cli.json,
-                "initialized",
-                serde_json::json!({
-                    "type":"initialized", "state_dir":dir, "peer":peer,
-                    "topic":state.topic, "advertises_self":true, "has_invite":false,
-                    "bootstrap_peer_count":0, "self_advertised":false,
-                    "alias":alias.effective(), "alias_enabled":alias.enabled()
-                }),
-            );
+            let mut options = setup::InitOptions::new(&dir);
+            options.force = force;
+            options.hostname_alias = !no_alias;
+            let state = setup::init(options)?;
+            print_new_state(cli.json, "initialized", &dir, &state);
         }
         Command::Join {
             input,
@@ -112,71 +116,50 @@ async fn run(cli: Cli) -> Result<()> {
             force,
             no_alias,
         } => {
-            let token = input.into_token()?;
-            let invite: Invite = token.parse()?;
-            let mut alias = AliasConfig::prepare(!no_alias)?;
-            let (state, peer, bootstrap_peer_count) =
-                save_joined_state(&dir, token, &invite, advertise_self, force, &mut alias)?;
-            cli::print_result(
-                cli.json,
-                "joined",
-                serde_json::json!({
-                    "type":"joined", "state_dir":dir, "peer":peer, "topic":state.topic,
-                    "advertises_self":advertise_self, "has_invite":true,
-                    "bootstrap_peer_count":bootstrap_peer_count, "self_advertised":false,
-                    "alias":alias.effective(), "alias_enabled":alias.enabled()
-                }),
-            );
+            let mut options = setup::JoinOptions::new(&dir, input.into_token()?);
+            options.advertise_self = advertise_self;
+            options.force = force;
+            options.hostname_alias = !no_alias;
+            let state = setup::join(options)?;
+            print_new_state(cli.json, "joined", &dir, &state);
         }
         Command::Alias { command } => {
-            let config = match command {
-                AliasCommand::Show => {
-                    let (state, secret) = State::load_for_doctor(&dir)?;
-                    state.validate_for_identity(secret.public())?;
-                    AliasConfig::load_for_identity(&dir, secret.public())?
-                }
-                AliasCommand::Set { alias } => AliasConfig::set(&dir, &alias)?,
-                AliasCommand::Clear => AliasConfig::clear(&dir)?,
-                AliasCommand::ResetHostname => AliasConfig::reset_hostname(&dir)?,
+            let alias = match command {
+                AliasCommand::Show => setup::alias(&dir)?,
+                AliasCommand::Set { alias } => setup::set_alias(&dir, &alias)?,
+                AliasCommand::Clear => setup::clear_alias(&dir)?,
+                AliasCommand::ResetHostname => setup::reset_alias_to_hostname(&dir)?,
             };
             let value = serde_json::json!({
-                "type":"alias", "enabled":config.enabled(),
-                "hostname":config.hostname(), "custom":config.custom(),
-                "alias":config.effective()
+                "type":"alias", "enabled":alias.enabled,
+                "hostname":alias.hostname, "custom":alias.custom,
+                "alias":alias.effective()
             });
             if cli.json {
                 cli::print_result(true, "", value);
-            } else if let Some(alias) = config.effective() {
+            } else if let Some(alias) = alias.effective() {
                 println!("{alias}");
             } else {
                 println!("alias disabled");
             }
         }
-        Command::Daemon { options } => node::run_daemon(&dir, options).await?,
+        Command::Daemon { options } => daemon::run_daemon(&dir, options).await?,
         Command::Invite => {
-            let (state, secret) = State::load_for_doctor(&dir)?;
-            let invite = state.validate()?;
-            let (token, invite) = state
-                .invite
-                .zip(invite)
+            let invite = setup::invite(&dir)?
                 .context("invite is not available yet; run `meshmsg daemon` first")?;
-            let self_advertised = invite
-                .bootstrap_peers
-                .iter()
-                .any(|peer| peer.id == secret.public());
             if cli.json {
                 cli::print_result(
                     true,
                     "",
                     serde_json::json!({
-                        "type":"invite", "token":token,
-                        "advertises_self":state.advertise_self, "has_invite":true,
-                        "bootstrap_peer_count":invite.bootstrap_peers.len(),
-                        "self_advertised":self_advertised
+                        "type":"invite", "token":invite.token,
+                        "advertises_self":invite.advertises_self, "has_invite":true,
+                        "bootstrap_peer_count":invite.bootstrap_peer_count,
+                        "self_advertised":invite.self_advertised
                     }),
                 );
             } else {
-                println!("{token}");
+                println!("{}", invite.token);
             }
         }
         Command::Stop => client_commands::stop(&dir, cli.json).await?,
@@ -311,23 +294,20 @@ async fn run(cli: Cli) -> Result<()> {
     Ok(())
 }
 
-fn save_joined_state(
-    dir: &std::path::Path,
-    token: String,
-    invite: &Invite,
-    advertise_self: bool,
-    force: bool,
-    alias: &mut AliasConfig,
-) -> Result<(State, String, usize)> {
-    // A newly generated identity cannot already be in this invite. Check before
-    // save_new creates an identity generation or replaces committed state.
-    if advertise_self {
-        invite.ensure_room_for_new_bootstrap_peer()?;
-    }
-    let bootstrap_peer_count = invite.bootstrap_peers.len();
-    let state = State::from_invite(token, invite, advertise_self);
-    let peer = state.save_new_with_alias(dir, force, alias)?;
-    Ok((state, peer, bootstrap_peer_count))
+/// The result of `meshmsg init` (`kind` "initialized") or `meshmsg join`
+/// ("joined"): the word alone, or as JSON the state that was committed.
+fn print_new_state(json: bool, kind: &str, dir: &std::path::Path, state: &setup::StateSummary) {
+    cli::print_result(
+        json,
+        kind,
+        serde_json::json!({
+            "type":kind, "state_dir":dir, "peer":state.peer, "topic":state.topic,
+            "advertises_self":state.advertises_self, "has_invite":state.has_invite,
+            "bootstrap_peer_count":state.bootstrap_peer_count,
+            "self_advertised":state.self_advertised,
+            "alias":state.alias.effective(), "alias_enabled":state.alias.enabled
+        }),
+    );
 }
 
 #[cfg(test)]
@@ -379,37 +359,5 @@ mod tests {
         assert!(!json_mode_requested(args(&[
             "meshmsg", "send", "--", "text", "--json"
         ])));
-    }
-    use crate::invite::MAX_BOOTSTRAP_PEERS;
-    use iroh::{EndpointAddr, SecretKey};
-    use iroh_gossip::TopicId;
-
-    #[test]
-    fn advertising_join_preflights_capacity_before_replacing_state() {
-        let dir = std::env::temp_dir().join(format!(
-            "meshmsg-join-preflight-test-{}",
-            rand::random::<u64>()
-        ));
-        State::new_topic().save_new(&dir, false).unwrap();
-        let config_before = std::fs::read(dir.join("config.json")).unwrap();
-        let files_before = std::fs::read_dir(&dir).unwrap().count();
-        let invite = Invite {
-            topic: TopicId::from_bytes([9; 32]),
-            bootstrap_peers: (0..MAX_BOOTSTRAP_PEERS)
-                .map(|_| EndpointAddr::new(SecretKey::generate().public()))
-                .collect(),
-        };
-
-        let mut alias = AliasConfig::prepare(false).unwrap();
-        let error = save_joined_state(&dir, invite.to_string(), &invite, true, true, &mut alias)
-            .unwrap_err();
-
-        assert!(error.to_string().contains("maximum"));
-        assert_eq!(
-            std::fs::read(dir.join("config.json")).unwrap(),
-            config_before
-        );
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), files_before);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

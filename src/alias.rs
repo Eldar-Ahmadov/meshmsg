@@ -36,7 +36,7 @@ impl AliasConfig {
     /// Capture and validate before a potentially destructive `--force` state replacement.
     pub(crate) fn prepare(enabled: bool) -> Result<Self> {
         let hostname = if enabled {
-            Some(short_hostname()?)
+            Some(ValidAlias::from_hostname()?.0)
         } else {
             None
         };
@@ -142,10 +142,11 @@ impl AliasConfig {
         Ok(config)
     }
 
-    pub(crate) fn set(dir: &Path, alias: &str) -> Result<Self> {
-        let alias = normalize_alias(alias)?;
+    /// Sets and enables `alias`. The caller validates it, by making the
+    /// [`ValidAlias`], before any state is touched.
+    pub(crate) fn set(dir: &Path, alias: ValidAlias) -> Result<Self> {
         Self::mutate(dir, move |config| {
-            config.alias = Some(alias);
+            config.alias = Some(alias.0);
             config.enabled = true;
             Ok(())
         })
@@ -161,10 +162,11 @@ impl AliasConfig {
         })
     }
 
-    pub(crate) fn reset_hostname(dir: &Path) -> Result<Self> {
-        let hostname = short_hostname()?;
+    /// Captures and enables `hostname`. The caller reads it, with
+    /// [`ValidAlias::from_hostname`], before any state is touched.
+    pub(crate) fn reset_hostname(dir: &Path, hostname: ValidAlias) -> Result<Self> {
         Self::mutate(dir, move |config| {
-            config.hostname = Some(hostname);
+            config.hostname = Some(hostname.0);
             config.alias = None;
             config.enabled = true;
             Ok(())
@@ -209,15 +211,58 @@ pub(crate) fn validate_alias(value: &str) -> Result<()> {
     Ok(())
 }
 
-fn short_hostname() -> Result<String> {
-    let hostname = hostname::get().context("read OS hostname")?;
-    let hostname = hostname
-        .to_str()
-        .context("OS hostname is not valid UTF-8")?
-        .split('.')
-        .next()
-        .context("OS hostname is empty")?;
-    normalize_alias(hostname).context("OS short hostname is not a valid node alias")
+/// An alias that [`validate_alias`] accepts. Only the two constructors
+/// below make one, so alias state can be written only from checked input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ValidAlias(String);
+
+impl ValidAlias {
+    /// `value`, lowercased, if that is a valid alias.
+    pub(crate) fn parse(value: &str) -> Result<Self> {
+        normalize_alias(value).map(Self)
+    }
+
+    /// The OS hostname up to its first dot, if that is a valid alias.
+    pub(crate) fn from_hostname() -> Result<Self> {
+        let hostname = os_hostname().context("read OS hostname")?;
+        let hostname = hostname
+            .to_str()
+            .context("OS hostname is not valid UTF-8")?
+            .split('.')
+            .next()
+            .context("OS hostname is empty")?;
+        Self::parse(hostname).context("OS short hostname is not a valid node alias")
+    }
+}
+
+#[cfg(not(test))]
+fn os_hostname() -> std::io::Result<std::ffi::OsString> {
+    hostname::get()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The hostname this test thread sees instead of the machine's.
+    static TEST_HOSTNAME: std::cell::RefCell<Option<std::ffi::OsString>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn os_hostname() -> std::io::Result<std::ffi::OsString> {
+    match TEST_HOSTNAME.with(|hostname| hostname.borrow().clone()) {
+        Some(hostname) => Ok(hostname),
+        None => hostname::get(),
+    }
+}
+
+/// Runs `run` with `hostname` as the OS hostname on this thread, so that a
+/// test of hostname capture does not depend on the machine it runs on.
+#[cfg(test)]
+pub(crate) fn with_hostname<T>(hostname: &str, run: impl FnOnce() -> T) -> T {
+    let previous = TEST_HOSTNAME.with(|slot| slot.replace(Some(hostname.into())));
+    let result = run();
+    TEST_HOSTNAME.with(|slot| *slot.borrow_mut() = previous);
+    result
 }
 
 #[cfg(test)]
@@ -226,6 +271,30 @@ mod tests {
 
     fn test_dir() -> std::path::PathBuf {
         std::env::temp_dir().join(format!("meshmsg-alias-test-{}", rand::random::<u64>()))
+    }
+
+    /// What the machine's own hostname gives, whether or not it is usable.
+    fn machine_hostname() -> std::result::Result<ValidAlias, String> {
+        ValidAlias::from_hostname().map_err(|error| format!("{error:#}"))
+    }
+
+    #[test]
+    fn a_stand_in_hostname_lasts_exactly_as_long_as_its_call() {
+        let stand_in = |hostname: &str| Ok(ValidAlias(hostname.to_owned()));
+        let before = machine_hostname();
+        let returned = with_hostname("stand-in-outer", || {
+            assert_eq!(machine_hostname(), stand_in("stand-in-outer"));
+            with_hostname("stand-in-inner", || {
+                assert_eq!(machine_hostname(), stand_in("stand-in-inner"));
+            });
+            // The inner call gave back the outer one's hostname, not the
+            // machine's and not its own.
+            assert_eq!(machine_hostname(), stand_in("stand-in-outer"));
+            "returned"
+        });
+        assert_eq!(returned, "returned");
+        assert_eq!(machine_hostname(), before);
+        assert_ne!(before, stand_in("stand-in-outer"));
     }
 
     #[test]
@@ -254,7 +323,7 @@ mod tests {
         };
         state.save_new_with_alias(&dir, false, &mut alias).unwrap();
 
-        let set = AliasConfig::set(&dir, "My-Node").unwrap();
+        let set = AliasConfig::set(&dir, ValidAlias::parse("My-Node").unwrap()).unwrap();
         assert_eq!(set.effective(), Some("my-node"));
         let cleared = AliasConfig::clear(&dir).unwrap();
         assert_eq!(cleared.hostname(), Some("captured-host"));
@@ -293,7 +362,6 @@ mod tests {
         // Simulate a crash after config.json replacement but before alias.json
         // replacement by using the test-only state helper.
         let new_peer = State::new_topic().save_new(&dir, true).unwrap();
-        let new_peer = PublicKey::from_str(&new_peer).unwrap();
         let error = AliasConfig::load_for_identity(&dir, new_peer).unwrap_err();
         assert!(error.to_string().contains("does not match"));
         fs::remove_dir_all(dir).unwrap();
