@@ -1,7 +1,7 @@
 use crate::{
     alias::AliasConfig,
     invite::Invite,
-    persistent::{self, PersistentError},
+    persistent::{self, PersistentError, PersistentErrorKind},
 };
 use anyhow::{Context, Result};
 use data_encoding::HEXLOWER;
@@ -74,6 +74,17 @@ impl std::fmt::Display for StateInUse {
 }
 
 impl std::error::Error for StateInUse {}
+
+/// Whether `error`, from loading state, says that none has been committed:
+/// config.json does not exist. Only a genuinely absent directory entry reads
+/// as missing, and a missing identity or alias file has a label of its own.
+pub(crate) fn is_not_initialized(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<PersistentError>()
+        .is_some_and(|error| {
+            error.kind() == PersistentErrorKind::Missing && error.label() == CONFIG_NAME
+        })
+}
 
 pub fn prepare_state_dir(dir: &Path) -> Result<()> {
     fs::create_dir_all(dir).context("create state directory")?;

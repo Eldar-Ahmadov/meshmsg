@@ -15,18 +15,17 @@
 //! Nothing here needs a running node or a tokio runtime. The functions do
 //! blocking file I/O, including the syncs that make a commit durable, so an
 //! async caller should run them on a blocking thread. Those that change
-//! state take the state lock a running node holds and fail with
-//! [`SetupErrorKind::StateInUse`] while one does; those that only read
+//! state take the state lock, which a running node holds, and fail with
+//! [`SetupErrorKind::StateInUse`] while it is held; those that only read
 //! ([`inspect`], [`invite`], [`alias`]) work beside a running node. A node
 //! reads its alias when it starts, so an alias change needs the node
 //! stopped and applies from its next start.
 
 use crate::{
     alias::{AliasConfig, ValidAlias},
-    config::{State, StateAlreadyExists, StateInUse},
+    config::{is_not_initialized, State, StateAlreadyExists, StateInUse},
     ids::peer_id,
     invite::{configured_details, Invite},
-    persistent::{PersistentError, PersistentErrorKind},
 };
 use iroh::PublicKey;
 use meshmsg_protocol::{PeerId, TopicId};
@@ -254,10 +253,17 @@ pub enum SetupErrorKind {
     /// [`init`] or [`join`] found committed state and `force` was not set.
     /// Nothing was changed; setting `force` replaces the state.
     AlreadyInitialized,
-    /// A running node, in this process or a `meshmsg daemon`, holds the
-    /// state lock, so the state cannot be changed. Nothing was changed;
-    /// stop the node and retry.
+    /// The state lock is held, so the state cannot be changed. Its holder
+    /// is a running node, in this process or a `meshmsg daemon`, or, for
+    /// the moment it takes, another setup call or `meshmsg` command that
+    /// is changing the state. Nothing was changed. If a node is running on
+    /// the directory, stop it first; otherwise retrying is enough.
     StateInUse,
+    /// The directory holds no state: [`init`] or [`join`] has to run first.
+    /// Every function that reads or changes existing state reports this.
+    /// Those that change state take the state lock before they look, and
+    /// may have created the directory for it.
+    NotInitialized,
     /// The token given to [`join`] is not an invite this version can read.
     /// Nothing was changed.
     InvalidInvite,
@@ -303,6 +309,8 @@ impl SetupError {
             SetupErrorKind::AlreadyInitialized
         } else if error.is::<StateInUse>() {
             SetupErrorKind::StateInUse
+        } else if is_not_initialized(&error) {
+            SetupErrorKind::NotInitialized
         } else {
             SetupErrorKind::Other
         };
@@ -395,7 +403,8 @@ fn default_alias(hostname_alias: bool) -> Result<AliasConfig, SetupError> {
 ///
 /// `Ok(None)` means the state is sound but has no invite yet: it was
 /// created by [`init`] and no node has come online on it. Starting a node
-/// writes the invite. State created by [`join`] always has one.
+/// writes the invite. State created by [`join`] always has one. A directory
+/// without state is the error [`SetupErrorKind::NotInitialized`].
 ///
 /// This takes no lock and can be called while a node runs.
 pub fn invite(state_dir: impl AsRef<Path>) -> Result<Option<StoredInvite>, SetupError> {
@@ -416,6 +425,7 @@ pub fn invite(state_dir: impl AsRef<Path>) -> Result<Option<StoredInvite>, Setup
 }
 
 /// Reads the alias selection of `state_dir`, as `meshmsg alias show` does.
+/// Fails with [`SetupErrorKind::NotInitialized`] if there is no state.
 ///
 /// This takes no lock and can be called while a node runs.
 pub fn alias(state_dir: impl AsRef<Path>) -> Result<AliasSettings, SetupError> {
@@ -427,8 +437,9 @@ pub fn alias(state_dir: impl AsRef<Path>) -> Result<AliasSettings, SetupError> {
 /// Makes `alias`, lowercased, the alias the node advertises, and enables
 /// advertising it, as `meshmsg alias set` does.
 ///
-/// Fails with [`SetupErrorKind::InvalidAlias`] or
-/// [`SetupErrorKind::StateInUse`] in the situations those describe.
+/// Fails with [`SetupErrorKind::InvalidAlias`],
+/// [`SetupErrorKind::StateInUse`] or [`SetupErrorKind::NotInitialized`] in
+/// the situations those describe.
 pub fn set_alias(state_dir: impl AsRef<Path>, alias: &str) -> Result<AliasSettings, SetupError> {
     let alias = ValidAlias::parse(alias)
         .map_err(|error| SetupError::new(SetupErrorKind::InvalidAlias, error))?;
@@ -439,7 +450,8 @@ pub fn set_alias(state_dir: impl AsRef<Path>, alias: &str) -> Result<AliasSettin
 /// `meshmsg alias clear` does. Peers can still address the node by its peer
 /// ID.
 ///
-/// Fails with [`SetupErrorKind::StateInUse`] while a node runs.
+/// Fails with [`SetupErrorKind::StateInUse`] or
+/// [`SetupErrorKind::NotInitialized`] in the situations those describe.
 pub fn clear_alias(state_dir: impl AsRef<Path>) -> Result<AliasSettings, SetupError> {
     changed_alias(AliasConfig::clear(state_dir.as_ref()))
 }
@@ -447,8 +459,9 @@ pub fn clear_alias(state_dir: impl AsRef<Path>) -> Result<AliasSettings, SetupEr
 /// Captures the current short OS hostname, removes the custom alias and
 /// advertises the hostname, as `meshmsg alias reset-hostname` does.
 ///
-/// Fails with [`SetupErrorKind::HostnameUnusable`] or
-/// [`SetupErrorKind::StateInUse`] in the situations those describe.
+/// Fails with [`SetupErrorKind::HostnameUnusable`],
+/// [`SetupErrorKind::StateInUse`] or [`SetupErrorKind::NotInitialized`] in
+/// the situations those describe.
 pub fn reset_alias_to_hostname(state_dir: impl AsRef<Path>) -> Result<AliasSettings, SetupError> {
     let hostname = ValidAlias::from_hostname()
         .map_err(|error| SetupError::new(SetupErrorKind::HostnameUnusable, error))?;
@@ -470,15 +483,9 @@ pub fn inspect(state_dir: impl AsRef<Path>) -> StateStatus {
     let dir = state_dir.as_ref();
     let state = match State::load(dir) {
         Ok(state) => state,
-        // Only config.json is read here, and only a genuinely absent
-        // directory entry reads as missing: a dangling link does not.
-        Err(error)
-            if error
-                .downcast_ref::<PersistentError>()
-                .is_some_and(|error| error.kind() == PersistentErrorKind::Missing) =>
-        {
-            return StateStatus::Uninitialized;
-        }
+        // Only a genuinely absent directory entry reads as missing: a
+        // dangling link does not.
+        Err(error) if is_not_initialized(&error) => return StateStatus::Uninitialized,
         Err(error) => return StateStatus::Broken(error),
     };
     match summarize(dir, state) {
@@ -815,16 +822,45 @@ mod tests {
         assert_eq!(cleared.effective(), None);
         assert_eq!(alias(&dir).unwrap(), cleared);
         fs::remove_dir_all(&dir).unwrap();
+    }
 
-        // Without state there is no alias to read or change.
-        assert_eq!(alias(&dir).unwrap_err().kind(), SetupErrorKind::Other);
-        assert_eq!(invite(&dir).unwrap_err().kind(), SetupErrorKind::Other);
-        assert_eq!(
-            set_alias(&dir, "node-1").unwrap_err().kind(),
-            SetupErrorKind::Other
+    #[test]
+    fn reading_or_changing_state_that_was_never_created_is_told_apart() {
+        let dir = unused_dir();
+        let not_initialized = |kind: SetupErrorKind| {
+            assert_eq!(kind, SetupErrorKind::NotInitialized);
+        };
+        // Whether the directory is absent, empty, or was created for the lock.
+        for _ in 0..2 {
+            not_initialized(invite(&dir).unwrap_err().kind());
+            not_initialized(alias(&dir).unwrap_err().kind());
+            assert!(matches!(inspect(&dir), StateStatus::Uninitialized));
+            not_initialized(set_alias(&dir, "node-1").unwrap_err().kind());
+            not_initialized(clear_alias(&dir).unwrap_err().kind());
+            let reset = with_hostname("test-host", || reset_alias_to_hostname(&dir));
+            not_initialized(reset.unwrap_err().kind());
+        }
+        // The text is the one the command line has always printed.
+        let missing = anyhow::Error::new(alias(&dir).unwrap_err());
+        assert!(
+            format!("{missing:#}").starts_with("config.json is missing: "),
+            "{missing:#}"
         );
-        // Taking the state lock may have created the directory.
-        let _ = fs::remove_dir_all(dir);
+
+        // State that lost a part is not state that was never created.
+        init(init_options(&dir)).unwrap();
+        fs::remove_file(dir.join("alias.json")).unwrap();
+        assert_eq!(alias(&dir).unwrap_err().kind(), SetupErrorKind::Other);
+        assert_eq!(clear_alias(&dir).unwrap_err().kind(), SetupErrorKind::Other);
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|extension| extension == "key") {
+                fs::remove_file(path).unwrap();
+            }
+        }
+        assert_eq!(invite(&dir).unwrap_err().kind(), SetupErrorKind::Other);
+        assert_eq!(clear_alias(&dir).unwrap_err().kind(), SetupErrorKind::Other);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

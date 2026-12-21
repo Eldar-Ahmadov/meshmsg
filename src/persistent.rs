@@ -89,6 +89,11 @@ impl PersistentError {
         self.kind
     }
 
+    /// Which piece of state failed, as its reader named it.
+    pub(crate) fn label(&self) -> &'static str {
+        self.label
+    }
+
     pub(crate) fn too_large(label: &'static str, limit: usize) -> Self {
         Self::new(PersistentErrorKind::TooLarge, label)
             .with_detail(format!("maximum {limit} bytes"))
