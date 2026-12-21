@@ -305,6 +305,23 @@ impl Directory {
         self.admit_at(bytes, topic, unix_timestamp_ms()?, Instant::now())
     }
 
+    /// Up to `limit` peers with a live lease, most recently heard first.
+    /// Their routes are in the presence lookup, so they can be dialed.
+    pub(crate) fn recent_peers(&self, limit: usize) -> Vec<PublicKey> {
+        let now = Instant::now();
+        let mut live: Vec<_> = self
+            .dynamic
+            .iter()
+            .filter(|(_, entry)| entry.expires > now)
+            .map(|(key, entry)| (std::cmp::Reverse(entry.last_seen_ms), key.to_string(), *key))
+            .collect();
+        live.sort_unstable();
+        live.into_iter()
+            .take(limit)
+            .map(|(_, _, key)| key)
+            .collect()
+    }
+
     #[cfg(test)]
     fn receive_at(
         &mut self,
@@ -633,6 +650,34 @@ mod tests {
         assert!(matches!(transition, Some(Event::PeerDiscovered(_))));
         // A refused record names nobody.
         assert!(directory.receive(&bytes, topic).is_err());
+    }
+
+    #[test]
+    fn recent_peers_are_the_freshest_live_leases() {
+        let topic = TopicId::from_bytes([16; 32]);
+        let wall = unix_timestamp_ms().unwrap();
+        let monotonic = Instant::now();
+        let mut directory = Directory::new(MemoryLookup::new());
+        assert!(directory.recent_peers(4).is_empty());
+        let secrets: Vec<_> = (0..3).map(|_| SecretKey::generate()).collect();
+        for (offset, secret) in secrets.iter().enumerate() {
+            let at = wall + offset as u64 * 1_000;
+            let bytes = SignedPresence::encode_at(
+                secret,
+                topic,
+                None,
+                endpoint(secret, 7_780),
+                at,
+                [7; 16],
+            )
+            .unwrap();
+            let _ = directory.receive_at(&bytes, topic, at, monotonic).unwrap();
+        }
+        let key = |index: usize| secrets[index].public();
+        assert_eq!(directory.recent_peers(2), vec![key(2), key(1)]);
+        assert_eq!(directory.recent_peers(9), vec![key(2), key(1), key(0)]);
+        let _ = directory.cleanup_at(monotonic + PRESENCE_LIFETIME);
+        assert!(directory.recent_peers(4).is_empty());
     }
 
     #[test]

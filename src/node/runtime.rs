@@ -73,6 +73,10 @@ const BOOTSTRAP_REDIAL_INTERVAL: Duration = Duration::from_secs(30);
 /// the next interval. Shorter than `BOOTSTRAP_SILENT_AFTER`, so that every
 /// peer that missed it announces, not only the one whose re-dial reached it.
 const BOOTSTRAP_REAPPEARED_AFTER: Duration = Duration::from_secs(60);
+/// How many of the most recently heard directory peers a daemon that is not
+/// joined to a topic also tries, beside its bootstrap peers and its
+/// neighbors on the other topic.
+const DIRECTORY_JOIN_SAMPLE: usize = 4;
 const ATTACHMENT_RETENTION_CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const ATTACHMENT_SPACE_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 /// Tracks liveness of the presence gossip swarm independently of its own
@@ -174,13 +178,21 @@ impl BootstrapRedial {
     }
 }
 
-fn presence_join_candidates(
+/// Whom a daemon that is not joined to one swarm asks to join it: its
+/// bootstrap peers, its neighbors in the other swarm, which are live members
+/// of the same topic, and a few recently heard directory peers. A restarted
+/// bootstrap node has no bootstrap peer but itself, so the other two are
+/// all it has. A Join that reaches a peer is answered even where that peer's
+/// stale view still holds the joiner, so this repairs the joiner whatever
+/// state its peers are in.
+fn join_candidates(
     bootstrap: &[iroh::PublicKey],
-    broadcast_neighbors: impl IntoIterator<Item = iroh::PublicKey>,
+    other_swarm_neighbors: impl IntoIterator<Item = iroh::PublicKey>,
+    recent: impl IntoIterator<Item = iroh::PublicKey>,
     me: iroh::PublicKey,
 ) -> Vec<iroh::PublicKey> {
     let mut candidates = bootstrap.to_vec();
-    for peer in broadcast_neighbors {
+    for peer in other_swarm_neighbors.into_iter().chain(recent) {
         if !candidates.contains(&peer) {
             candidates.push(peer);
         }
@@ -434,15 +446,30 @@ impl Daemon {
             .spawn_retention(async move { storage.automatic_retention_pass().await });
     }
 
+    /// Keeps this daemon joined to both swarms.
+    ///
+    /// A swarm this daemon is not joined to is joined every tick through
+    /// [`join_candidates`]. While it is joined, the bootstrap peers that
+    /// [`BootstrapRedial`] finds silent are dialed again in it.
     async fn rejoin(&mut self) -> Result<()> {
-        let silent = self.bootstrap_redial.take_due(tokio::time::Instant::now());
+        let now = tokio::time::Instant::now();
+        let silent = self.bootstrap_redial.take_due(now);
+        let recent = self.directory.recent_peers(DIRECTORY_JOIN_SAMPLE);
         let node = &self.node;
-        let joined = node.receiver.is_joined();
-        if !node.bootstrap_peers.is_empty() && !joined {
-            node.sender
-                .join_peers(node.bootstrap_peers.clone())
-                .await
-                .context("retry gossip bootstrap peers after connectivity loss")?;
+        let me = node.endpoint.id();
+        if !node.receiver.is_joined() {
+            let candidates = join_candidates(
+                &node.bootstrap_peers,
+                node.presence_receiver.neighbors(),
+                recent.iter().copied(),
+                me,
+            );
+            if !candidates.is_empty() {
+                node.sender
+                    .join_peers(candidates)
+                    .await
+                    .context("retry gossip peers after connectivity loss")?;
+            }
         } else if !silent.is_empty() {
             node.sender
                 .join_peers(silent.clone())
@@ -451,18 +478,18 @@ impl Daemon {
         }
         // The presence swarm is separate from the broadcast swarm, so it
         // can stay partitioned (or hold stale neighbors) while broadcast
-        // traffic still flows. Live broadcast neighbors are reachable
-        // members of the same topic: use them as additional contacts.
+        // traffic still flows.
         let presence_lost = !node.presence_receiver.is_joined();
         if presence_lost
             || self
                 .presence_health
-                .take_repair(node.receiver.is_joined(), tokio::time::Instant::now())
+                .take_repair(node.receiver.is_joined(), now)
         {
-            let candidates = presence_join_candidates(
+            let candidates = join_candidates(
                 &node.bootstrap_peers,
                 node.receiver.neighbors(),
-                node.endpoint.id(),
+                recent.iter().copied(),
+                me,
             );
             if !candidates.is_empty() {
                 node.presence_sender
@@ -841,14 +868,18 @@ mod tests {
     }
 
     #[test]
-    fn presence_join_candidates_merge_bootstrap_and_broadcast_neighbors() {
+    fn join_candidates_merge_bootstrap_other_swarm_and_recent_peers() {
         let me = iroh::SecretKey::generate().public();
         let a = iroh::SecretKey::generate().public();
         let b = iroh::SecretKey::generate().public();
+        let c = iroh::SecretKey::generate().public();
         assert_eq!(
-            presence_join_candidates(&[a, me], [a, b, me], me),
-            vec![a, b]
+            join_candidates(&[a, me], [a, b, me], [c, b], me),
+            vec![a, b, c]
         );
-        assert!(presence_join_candidates(&[], [], me).is_empty());
+        // A restarted bootstrap node lists only itself, and still has its
+        // neighbors in the other swarm and its directory to ask.
+        assert_eq!(join_candidates(&[me], [b], [c], me), vec![b, c]);
+        assert!(join_candidates(&[me], [], [], me).is_empty());
     }
 }
