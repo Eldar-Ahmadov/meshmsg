@@ -60,14 +60,22 @@ const PRESENCE_REPAIR_INTERVAL: Duration = Duration::from_secs(90);
 /// lost announcement leaves a 60 s gap, and 5 s more allow for delivery.
 ///
 /// A bootstrap peer that restarts comes back with nobody to dial when its own
-/// invite lists only itself, while the peers it served stay joined to each
-/// other and never run the not-joined rejoin. Gossip forgets a peer whose
+/// invite lists only itself, and the peers it served stay joined to each
+/// other, so they never run the not-joined rejoin. Gossip forgets a peer whose
 /// connection closed, so nothing else would dial it again.
 const BOOTSTRAP_SILENT_AFTER: Duration = Duration::from_secs(65);
-/// Minimum spacing between re-dials of one silent bootstrap peer. A peer that
-/// is gone for good costs one join on each topic (and Gossip's one retry of
-/// each) per interval.
-const BOOTSTRAP_REDIAL_INTERVAL: Duration = Duration::from_secs(30);
+/// The shortest and longest wait between two re-dials of a bootstrap peer
+/// that stays silent. In between, the wait is a quarter of the silence so
+/// far: a peer that is gone for good, or alive but never heard, is dialed
+/// 5 times in its first 4 minutes of silence, 18 in its first hour, and then
+/// every 10 minutes, and a peer back from an outage of length T is dialed
+/// within T / 4 (at most 10 minutes) plus jitter.
+const BOOTSTRAP_REDIAL_MIN: Duration = Duration::from_secs(30);
+const BOOTSTRAP_REDIAL_MAX: Duration = Duration::from_secs(10 * 60);
+/// Each scheduled re-dial is delayed by a random part of this, so that the
+/// peers of a restarted bootstrap peer, which all heard it last at the same
+/// moment, do not dial it in the same second.
+const BOOTSTRAP_REDIAL_JITTER: Duration = Duration::from_secs(10);
 /// A bootstrap peer heard again after this much silence was most likely cut
 /// off, and its directory lacks this daemon: announce at once rather than at
 /// the next interval. Shorter than `BOOTSTRAP_SILENT_AFTER`, so that every
@@ -114,67 +122,147 @@ impl PresenceHealth {
     }
 }
 
-/// Decides which bootstrap peers to dial again while this daemon is joined.
+/// One of the two Gossip swarms a daemon belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Swarm {
+    Broadcast,
+    Presence,
+}
+
+/// Decides when to dial a bootstrap peer again while this daemon is joined.
 ///
-/// Presence silence, not Gossip neighbor membership, is the trigger. In a
+/// Presence evidence, not Gossip neighbor membership, is the trigger. In a
 /// swarm larger than a Gossip active view (five peers), most nodes are not a
-/// neighbor of a given bootstrap peer, yet hear its presence through the swarm.
-/// A join sent to such a live peer would make it take the joiner as a neighbor
-/// in place of another, so re-dialing every non-neighbor would rewire the
-/// overlay on every interval. Gossip itself ignores a join to a peer that is
-/// already its neighbor, so a stale neighbor list cannot suppress a re-dial.
+/// neighbor of a given bootstrap peer, yet hear its presence through the
+/// swarm. A join sent to such a live peer makes it take the joiner as a
+/// neighbor in place of another, so re-dialing every non-neighbor would
+/// rewire the overlay on every interval.
+///
+/// Evidence is any validly signed presence record of the peer that orders
+/// after the last one seen, admitted or not: a peer whose records this
+/// daemon refuses for their timestamps (a wrong clock on either side) is
+/// alive and in the swarm all the same. A peer that gives no evidence at all
+/// (gone for good, or unable to announce) is re-dialed with a growing wait,
+/// so that it costs a bounded number of joins. Becoming a Gossip neighbor is
+/// deliberately not evidence: a live peer that cannot announce would answer
+/// every re-dial, and resetting the wait on that would re-dial it forever.
+///
+/// Gossip ignores a join to a peer in its active view, and after a peer was
+/// killed the view can hold it for a minute or more until the dead connection
+/// times out. A re-dial made while this daemon's own neighbor list held the
+/// peer is therefore repeated as soon as the peer leaves that list.
 struct BootstrapRedial {
     /// The invite's bootstrap peers other than this node, at most
     /// `MAX_BOOTSTRAP_PEERS`, in invite order.
     peers: Vec<(iroh::PublicKey, BootstrapContact)>,
+    /// Returns a random duration below its argument; fixed in tests.
+    jitter: fn(Duration) -> Duration,
 }
 
 struct BootstrapContact {
-    /// When the peer's presence was last admitted. Startup counts: it has
-    /// just joined every bootstrap peer.
+    /// When evidence of the peer last arrived. Startup counts: it has just
+    /// joined every bootstrap peer.
     heard: tokio::time::Instant,
-    /// The last re-dial since then.
-    redialed: Option<tokio::time::Instant>,
+    /// The latest signed record seen from the peer.
+    latest: Option<presence::PresenceOrder>,
+    /// When the next re-dial is due.
+    due: tokio::time::Instant,
+    /// Swarms whose last re-dial Gossip likely ignored, for the peer was in
+    /// this daemon's neighbor list there.
+    absorbed: [bool; 2],
+}
+
+fn random_jitter(max: Duration) -> Duration {
+    max.mul_f64(rand::random::<f64>())
 }
 
 impl BootstrapRedial {
-    fn new(bootstrap: &[iroh::PublicKey], now: tokio::time::Instant) -> Self {
-        let contact = || BootstrapContact {
-            heard: now,
-            redialed: None,
-        };
-        Self {
-            peers: bootstrap.iter().map(|peer| (*peer, contact())).collect(),
-        }
+    fn new(
+        bootstrap: &[iroh::PublicKey],
+        now: tokio::time::Instant,
+        jitter: fn(Duration) -> Duration,
+    ) -> Self {
+        let peers = bootstrap
+            .iter()
+            .map(|peer| {
+                let contact = BootstrapContact {
+                    heard: now,
+                    latest: None,
+                    due: now + BOOTSTRAP_SILENT_AFTER + jitter(BOOTSTRAP_REDIAL_JITTER),
+                    absorbed: [false; 2],
+                };
+                (*peer, contact)
+            })
+            .collect();
+        Self { peers, jitter }
     }
 
-    /// Records an admitted presence record signed by `peer`. Returns whether
-    /// it ends a silence of `BOOTSTRAP_REAPPEARED_AFTER`, so that this daemon
-    /// should announce now.
-    fn heard(&mut self, peer: iroh::PublicKey, now: tokio::time::Instant) -> bool {
-        let Some((_, contact)) = self.peers.iter_mut().find(|(key, _)| *key == peer) else {
+    fn contact(&mut self, peer: iroh::PublicKey) -> Option<&mut BootstrapContact> {
+        self.peers
+            .iter_mut()
+            .find(|(key, _)| *key == peer)
+            .map(|(_, contact)| contact)
+    }
+
+    /// Records a validly signed presence record of `peer` with `order`.
+    /// Returns whether it is new evidence that ends a silence of
+    /// `BOOTSTRAP_REAPPEARED_AFTER`, so that this daemon should announce now.
+    fn heard(
+        &mut self,
+        peer: iroh::PublicKey,
+        order: presence::PresenceOrder,
+        now: tokio::time::Instant,
+    ) -> bool {
+        let jitter = self.jitter;
+        let Some(contact) = self.contact(peer) else {
             return false;
         };
+        // A replayed or reordered record proves nothing new.
+        if contact.latest.is_some_and(|latest| order <= latest) {
+            return false;
+        }
+        contact.latest = Some(order);
         let reappeared = now.saturating_duration_since(contact.heard) >= BOOTSTRAP_REAPPEARED_AFTER;
         contact.heard = now;
-        contact.redialed = None;
+        contact.due = now + BOOTSTRAP_SILENT_AFTER + jitter(BOOTSTRAP_REDIAL_JITTER);
+        contact.absorbed = [false; 2];
         reappeared
     }
 
-    /// Returns the bootstrap peers due a re-dial at `now`, and records it.
+    /// Returns the bootstrap peers due a re-dial at `now`, and schedules
+    /// their next one.
     fn take_due(&mut self, now: tokio::time::Instant) -> Vec<iroh::PublicKey> {
+        let jitter = self.jitter;
         let mut due = Vec::new();
         for (peer, contact) in &mut self.peers {
-            let silent = now.saturating_duration_since(contact.heard) >= BOOTSTRAP_SILENT_AFTER;
-            let spaced = contact.redialed.is_none_or(|last| {
-                now.saturating_duration_since(last) >= BOOTSTRAP_REDIAL_INTERVAL
-            });
-            if silent && spaced {
-                contact.redialed = Some(now);
-                due.push(*peer);
+            if now < contact.due {
+                continue;
             }
+            let silence = now.saturating_duration_since(contact.heard);
+            let wait = (silence / 4).clamp(BOOTSTRAP_REDIAL_MIN, BOOTSTRAP_REDIAL_MAX);
+            contact.due = now + wait + jitter(BOOTSTRAP_REDIAL_JITTER);
+            contact.absorbed = [false; 2];
+            due.push(*peer);
         }
         due
+    }
+
+    /// Notes that the re-dial of `peer` just made in `swarm` went to a peer
+    /// in this daemon's neighbor list there, which Gossip ignores.
+    fn absorbed(&mut self, peer: iroh::PublicKey, swarm: Swarm) {
+        if let Some(contact) = self.contact(peer) {
+            contact.absorbed[swarm as usize] = true;
+        }
+    }
+
+    /// `peer` left this daemon's neighbor list in `swarm`. If that list
+    /// absorbed its last re-dial, the re-dial is due again now.
+    fn neighbor_down(&mut self, peer: iroh::PublicKey, swarm: Swarm, now: tokio::time::Instant) {
+        if let Some(contact) = self.contact(peer) {
+            if std::mem::take(&mut contact.absorbed[swarm as usize]) {
+                contact.due = contact.due.min(now);
+            }
+        }
     }
 }
 
@@ -297,6 +385,7 @@ impl Daemon {
             bootstrap_redial: BootstrapRedial::new(
                 &node.bootstrap_peers,
                 tokio::time::Instant::now(),
+                random_jitter,
             ),
             gossip_events: GossipEventHandler::default(),
             neighbor_announcement_pending: true,
@@ -347,6 +436,13 @@ impl Daemon {
     }
 
     fn on_broadcast_event(&mut self, value: Event) -> Result<()> {
+        if let Event::NeighborDown(peer) = &value {
+            self.bootstrap_redial.neighbor_down(
+                *peer,
+                Swarm::Broadcast,
+                tokio::time::Instant::now(),
+            );
+        }
         let now_ms = unix_timestamp_ms()?;
         let events = self
             .gossip_events
@@ -381,19 +477,38 @@ impl Daemon {
                     // Never let receive-time cleanup swallow an expiry. The
                     // explicit cleanup transition is emitted first.
                     self.expire_peers();
-                    if let Ok((signer, transition)) =
-                        self.directory.receive(&message.content, self.topic)
-                    {
-                        let now = tokio::time::Instant::now();
-                        self.presence_health.received(now);
-                        if let Some(transition) = transition {
-                            let _ = self.event_tx.send(transition);
+                    let now = tokio::time::Instant::now();
+                    match self.directory.receive(&message.content, self.topic) {
+                        Ok(admitted) => {
+                            self.presence_health.received(now);
+                            if let Some(transition) = admitted.transition {
+                                let _ = self.event_tx.send(transition);
+                            }
+                            return self.bootstrap_redial.heard(
+                                admitted.signer,
+                                admitted.order,
+                                now,
+                            );
                         }
-                        return self.bootstrap_redial.heard(signer, now);
+                        // Refused, but perhaps only for its timestamps.
+                        Err(_) => {
+                            if let Some((signer, order)) =
+                                presence::signed_order(&message.content, self.topic)
+                            {
+                                return self.bootstrap_redial.heard(signer, order, now);
+                            }
+                        }
                     }
                 }
             }
-            Event::NeighborDown(source) => self.presence_sources.remove(source),
+            Event::NeighborDown(source) => {
+                self.presence_sources.remove(source);
+                self.bootstrap_redial.neighbor_down(
+                    source,
+                    Swarm::Presence,
+                    tokio::time::Instant::now(),
+                );
+            }
             Event::NeighborUp(_) => self.on_presence_neighbor_up(),
             // Lagged and event kinds added by later iroh-gossip releases need
             // no presence handling.
@@ -450,11 +565,24 @@ impl Daemon {
     ///
     /// A swarm this daemon is not joined to is joined every tick through
     /// [`join_candidates`]. While it is joined, the bootstrap peers that
-    /// [`BootstrapRedial`] finds silent are dialed again in it.
+    /// [`BootstrapRedial`] finds due are dialed again in it.
     async fn rejoin(&mut self) -> Result<()> {
         let now = tokio::time::Instant::now();
-        let silent = self.bootstrap_redial.take_due(now);
         let recent = self.directory.recent_peers(DIRECTORY_JOIN_SAMPLE);
+        let due = self.bootstrap_redial.take_due(now);
+        for peer in &due {
+            if self.node.receiver.neighbors().any(|known| known == *peer) {
+                self.bootstrap_redial.absorbed(*peer, Swarm::Broadcast);
+            }
+            if self
+                .node
+                .presence_receiver
+                .neighbors()
+                .any(|known| known == *peer)
+            {
+                self.bootstrap_redial.absorbed(*peer, Swarm::Presence);
+            }
+        }
         let node = &self.node;
         let me = node.endpoint.id();
         if !node.receiver.is_joined() {
@@ -470,9 +598,9 @@ impl Daemon {
                     .await
                     .context("retry gossip peers after connectivity loss")?;
             }
-        } else if !silent.is_empty() {
+        } else if !due.is_empty() {
             node.sender
-                .join_peers(silent.clone())
+                .join_peers(due.clone())
                 .await
                 .context("re-dial silent gossip bootstrap peers")?;
         }
@@ -497,9 +625,9 @@ impl Daemon {
                     .await
                     .context("retry presence peers after connectivity loss")?;
             }
-        } else if !silent.is_empty() {
+        } else if !due.is_empty() {
             node.presence_sender
-                .join_peers(silent)
+                .join_peers(due)
                 .await
                 .context("re-dial silent presence bootstrap peers")?;
         }
@@ -820,51 +948,119 @@ mod tests {
         assert!(health.take_repair(true, fresh + PRESENCE_STALE_AFTER));
     }
 
-    #[test]
-    fn silent_bootstrap_peers_are_redialed_with_spacing_and_heard_ones_never() {
-        let start = tokio::time::Instant::now();
-        let at = |seconds| start + Duration::from_secs(seconds);
-        let silent = iroh::SecretKey::generate().public();
-        let heard = iroh::SecretKey::generate().public();
-        let mut redial = BootstrapRedial::new(&[silent, heard], start);
-        // Ticks come every 5 seconds; `heard` announces every 30, `silent` never.
-        let mut due = Vec::new();
-        for seconds in (5..=140).step_by(5) {
-            if seconds % 30 == 0 {
-                assert!(!redial.heard(heard, at(seconds)));
+    fn no_jitter(_: Duration) -> Duration {
+        Duration::ZERO
+    }
+
+    /// The ticks in `from..=to` (every 5 seconds) at which `redial` finds
+    /// `peer` due, with `heard` announcing every 30 seconds throughout.
+    fn due_ticks(
+        redial: &mut BootstrapRedial,
+        start: tokio::time::Instant,
+        peer: iroh::PublicKey,
+        heard: Option<iroh::PublicKey>,
+        from: u64,
+        to: u64,
+    ) -> Vec<u64> {
+        let mut ticks = Vec::new();
+        for seconds in (from..=to).step_by(5) {
+            let now = start + Duration::from_secs(seconds);
+            if let Some(heard) = heard.filter(|_| seconds % 30 == 0) {
+                assert!(!redial.heard(heard, (seconds, [0; 16]), now));
             }
-            if !redial.take_due(at(seconds)).is_empty() {
-                due.push(seconds);
+            let due = redial.take_due(now);
+            assert!(heard.is_none_or(|heard| !due.contains(&heard)));
+            if due.contains(&peer) {
+                ticks.push(seconds);
             }
         }
-        // Startup has just joined every bootstrap peer; then each re-dial
-        // waits out its interval.
-        assert_eq!(due, [65, 95, 125]);
-        assert_eq!(redial.take_due(at(155)), vec![silent]);
+        ticks
+    }
 
-        // Heard again after that silence: announce, and stop re-dialing it
-        // until it falls silent once more.
-        assert!(redial.heard(silent, at(157)));
-        assert!(redial.take_due(at(160)).is_empty());
-        assert!(!redial.heard(heard, at(170)));
-        assert!(redial.take_due(at(221)).is_empty());
-        assert_eq!(redial.take_due(at(222)), vec![silent]);
-        assert!(redial.heard(silent, at(230)));
-        // A shorter gap, such as one lost announcement, asks for nothing.
-        assert!(!redial.heard(silent, at(280)));
-        assert!(!redial.heard(silent, at(339)));
-        assert!(redial.heard(silent, at(399)));
-        // Only bootstrap peers are tracked, and a clock read before the
-        // start, as a racing tick could see, is no silence.
+    #[test]
+    fn silent_bootstrap_peers_are_redialed_ever_more_rarely_and_heard_ones_never() {
+        let start = tokio::time::Instant::now();
+        let silent = iroh::SecretKey::generate().public();
+        let heard = iroh::SecretKey::generate().public();
+        let mut redial = BootstrapRedial::new(&[silent, heard], start, no_jitter);
+        // Startup has just joined every bootstrap peer. Then the wait is a
+        // quarter of the silence, from 30 seconds up to 10 minutes.
+        let ticks = due_ticks(&mut redial, start, silent, Some(heard), 5, 4 * 3600);
+        assert_eq!(&ticks[..6], [65, 95, 125, 160, 200, 250]);
+        let in_first = |seconds| ticks.iter().filter(|tick| **tick <= seconds).count();
+        assert_eq!(in_first(240), 5);
+        assert_eq!(in_first(3600), 18);
+        let gaps: Vec<_> = ticks.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        assert!(gaps.windows(2).all(|pair| pair[0] <= pair[1]), "{gaps:?}");
+        assert_eq!(*gaps.last().unwrap(), 600);
+        assert_eq!(ticks.len(), 36);
+    }
+
+    #[test]
+    fn evidence_of_a_peer_resets_its_redials_and_old_records_do_not() {
+        let start = tokio::time::Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let peer = iroh::SecretKey::generate().public();
+        let mut redial = BootstrapRedial::new(&[peer], start, no_jitter);
+        assert_eq!(redial.take_due(at(3_600)), vec![peer]);
+        // Back after an hour: announce at once, and wait out a fresh silence.
+        assert!(redial.heard(peer, (10, [1; 16]), at(3_601)));
+        assert!(redial.take_due(at(3_665)).is_empty());
+        assert_eq!(redial.take_due(at(3_666)), vec![peer]);
+        // A replay of that record, or an older one, is no evidence.
+        assert!(!redial.heard(peer, (10, [1; 16]), at(3_700)));
+        assert!(!redial.heard(peer, (9, [9; 16]), at(3_700)));
+        assert_eq!(redial.take_due(at(3_700)), vec![peer]);
+        // A later record does count. One within a minute of the last asks
+        // for no announcement; one after a longer gap does.
+        assert!(redial.heard(peer, (10, [2; 16]), at(3_701)));
+        assert!(!redial.heard(peer, (11, [0; 16]), at(3_760)));
+        assert!(redial.heard(peer, (12, [0; 16]), at(3_820)));
+        // Only bootstrap peers are tracked.
         let stranger = iroh::SecretKey::generate().public();
-        assert!(!redial.heard(stranger, at(1_000)));
-        assert_eq!(redial.peers.len(), 2);
-        let mut fresh = BootstrapRedial::new(&[silent], at(10));
-        assert!(fresh.take_due(start).is_empty());
-        assert!(!fresh.heard(silent, start));
-        assert!(BootstrapRedial::new(&[], start)
-            .take_due(at(1_000))
+        assert!(!redial.heard(stranger, (1, [0; 16]), at(9_000)));
+        assert_eq!(redial.peers.len(), 1);
+        assert!(BootstrapRedial::new(&[], start, no_jitter)
+            .take_due(at(9_000))
             .is_empty());
+    }
+
+    #[test]
+    fn a_redial_absorbed_by_a_stale_neighbor_is_repeated_when_it_leaves() {
+        let start = tokio::time::Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let peer = iroh::SecretKey::generate().public();
+        let mut redial = BootstrapRedial::new(&[peer], start, no_jitter);
+        assert_eq!(redial.take_due(at(65)), vec![peer]);
+        redial.absorbed(peer, Swarm::Broadcast);
+        // Leaving the other swarm's list, or before any absorbed re-dial,
+        // changes nothing.
+        redial.neighbor_down(peer, Swarm::Presence, at(70));
+        assert!(redial.take_due(at(75)).is_empty());
+        redial.neighbor_down(peer, Swarm::Broadcast, at(80));
+        assert_eq!(redial.take_due(at(80)), vec![peer]);
+        // Once only: the repeat was not absorbed.
+        redial.neighbor_down(peer, Swarm::Broadcast, at(85));
+        assert!(redial.take_due(at(85)).is_empty());
+        assert_eq!(redial.take_due(at(110)), vec![peer]);
+        // Hearing the peer clears an absorbed re-dial.
+        redial.absorbed(peer, Swarm::Presence);
+        assert!(redial.heard(peer, (1, [0; 16]), at(111)));
+        redial.neighbor_down(peer, Swarm::Presence, at(112));
+        assert!(redial.take_due(at(112)).is_empty());
+    }
+
+    #[test]
+    fn redials_are_spread_by_jitter_below_its_bound() {
+        let start = tokio::time::Instant::now();
+        let peer = iroh::SecretKey::generate().public();
+        let mut redial = BootstrapRedial::new(&[peer], start, |max| max);
+        let ticks = due_ticks(&mut redial, start, peer, None, 5, 300);
+        assert_eq!(ticks, [75, 115, 155, 205, 270]);
+        for _ in 0..1_000 {
+            let jitter = random_jitter(BOOTSTRAP_REDIAL_JITTER);
+            assert!(jitter < BOOTSTRAP_REDIAL_JITTER, "{jitter:?}");
+        }
     }
 
     #[test]

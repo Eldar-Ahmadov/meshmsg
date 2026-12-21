@@ -160,6 +160,26 @@ impl SignedPresence {
     }
 
     fn decode(bytes: &[u8], topic: TopicId, at_ms: u64) -> Result<PresencePayload> {
+        let payload = Self::verify(bytes, topic)?;
+        let skew_ms = PRESENCE_FUTURE_SKEW.as_millis() as u64;
+        anyhow::ensure!(
+            payload.issued_ms <= at_ms.saturating_add(skew_ms),
+            "presence timestamp is too far in the future"
+        );
+        anyhow::ensure!(
+            payload.expires_ms
+                == payload
+                    .issued_ms
+                    .saturating_add(PRESENCE_LIFETIME.as_millis() as u64),
+            "presence lifetime is invalid"
+        );
+        anyhow::ensure!(at_ms <= payload.expires_ms, "presence record is expired");
+        Ok(payload)
+    }
+
+    /// Checks everything about a record but its timestamps against this
+    /// daemon's clock: framing, version, topic, fields, and signature.
+    fn verify(bytes: &[u8], topic: TopicId) -> Result<PresencePayload> {
         anyhow::ensure!(
             bytes.len() <= MAX_PRESENCE_FRAME,
             "presence record exceeds {MAX_PRESENCE_FRAME} bytes"
@@ -185,25 +205,31 @@ impl SignedPresence {
             .sender
             .verify(&signed, &iroh::Signature::from_bytes(&record.signature))
             .context("verify presence signature")?;
-        let skew_ms = PRESENCE_FUTURE_SKEW.as_millis() as u64;
-        anyhow::ensure!(
-            record.payload.issued_ms <= at_ms.saturating_add(skew_ms),
-            "presence timestamp is too far in the future"
-        );
-        anyhow::ensure!(
-            record.payload.expires_ms
-                == record
-                    .payload
-                    .issued_ms
-                    .saturating_add(PRESENCE_LIFETIME.as_millis() as u64),
-            "presence lifetime is invalid"
-        );
-        anyhow::ensure!(
-            at_ms <= record.payload.expires_ms,
-            "presence record is expired"
-        );
         Ok(record.payload)
     }
+}
+
+/// A signed presence record's place in its signer's sequence: later records
+/// order after earlier ones, and only the signer can make a later one.
+pub(crate) type PresenceOrder = (u64, [u8; 16]);
+
+/// The signer and order of a presence record for `topic` with a valid
+/// signature, whatever its timestamps say. A record that `Directory` refused
+/// as expired or from the future, as a peer with a wrong clock sends, is
+/// still evidence that its signer is alive and in the presence swarm, once
+/// it orders after every record seen from that signer before.
+pub(crate) fn signed_order(bytes: &[u8], topic: TopicId) -> Option<(PublicKey, PresenceOrder)> {
+    SignedPresence::verify(bytes, topic)
+        .ok()
+        .map(|payload| (payload.sender, (payload.issued_ms, payload.id)))
+}
+
+/// A record [`Directory::receive`] admitted.
+#[must_use = "the lifecycle event's revision is already taken; publish it"]
+pub(crate) struct Admitted {
+    pub(crate) signer: PublicKey,
+    pub(crate) order: PresenceOrder,
+    pub(crate) transition: Option<Event>,
 }
 
 #[derive(Debug, Clone)]
@@ -293,15 +319,10 @@ impl Directory {
         Ok(())
     }
 
-    /// Admits one signed record and returns its signer with the lifecycle
-    /// event it causes, if any. The caller must publish that event: its
-    /// revision is already taken.
-    #[must_use = "the lifecycle event's revision is already taken; publish it"]
-    pub(crate) fn receive(
-        &mut self,
-        bytes: &[u8],
-        topic: TopicId,
-    ) -> Result<(PublicKey, Option<Event>)> {
+    /// Admits one signed record and returns its signer and order with the
+    /// lifecycle event it causes, if any. The caller must publish that
+    /// event: its revision is already taken.
+    pub(crate) fn receive(&mut self, bytes: &[u8], topic: TopicId) -> Result<Admitted> {
         self.admit_at(bytes, topic, unix_timestamp_ms()?, Instant::now())
     }
 
@@ -331,7 +352,7 @@ impl Directory {
         monotonic_now: Instant,
     ) -> Result<Option<Event>> {
         self.admit_at(bytes, topic, wall_ms, monotonic_now)
-            .map(|(_, transition)| transition)
+            .map(|admitted| admitted.transition)
     }
 
     fn admit_at(
@@ -340,7 +361,7 @@ impl Directory {
         topic: TopicId,
         wall_ms: u64,
         monotonic_now: Instant,
-    ) -> Result<(PublicKey, Option<Event>)> {
+    ) -> Result<Admitted> {
         let payload = SignedPresence::decode(bytes, topic, wall_ms)?;
         let ordering = (payload.issued_ms, payload.id);
         if self
@@ -389,7 +410,11 @@ impl Directory {
         // MemoryLookup::add_endpoint_info merges direct addresses forever. Presence
         // records are snapshots, so replace this source's record in full instead.
         self.presence_lookup.set_endpoint_info(endpoint);
-        Ok((payload.sender, transition))
+        Ok(Admitted {
+            signer: payload.sender,
+            order: ordering,
+            transition,
+        })
     }
 
     /// Expires overdue leases and returns their lifecycle events in key order.
@@ -640,16 +665,65 @@ mod tests {
     }
 
     #[test]
-    fn an_admitted_record_names_its_signer() {
+    fn an_admitted_record_names_its_signer_and_order() {
         let secret = SecretKey::generate();
         let topic = TopicId::from_bytes([13; 32]);
         let mut directory = Directory::new(MemoryLookup::new());
-        let bytes = SignedPresence::encode(&secret, topic, None, endpoint(&secret, 7_778)).unwrap();
-        let (signer, transition) = directory.receive(&bytes, topic).unwrap();
-        assert_eq!(signer, secret.public());
-        assert!(matches!(transition, Some(Event::PeerDiscovered(_))));
+        let wall = unix_timestamp_ms().unwrap();
+        let bytes = SignedPresence::encode_at(
+            &secret,
+            topic,
+            None,
+            endpoint(&secret, 7_778),
+            wall,
+            [5; 16],
+        )
+        .unwrap();
+        let admitted = directory.receive(&bytes, topic).unwrap();
+        assert_eq!(admitted.signer, secret.public());
+        assert_eq!(admitted.order, (wall, [5; 16]));
+        assert!(matches!(
+            admitted.transition,
+            Some(Event::PeerDiscovered(_))
+        ));
         // A refused record names nobody.
         assert!(directory.receive(&bytes, topic).is_err());
+    }
+
+    #[test]
+    fn a_signed_record_shows_its_signer_whatever_the_clocks_say() {
+        let secret = SecretKey::generate();
+        let topic = TopicId::from_bytes([14; 32]);
+        let wall = unix_timestamp_ms().unwrap();
+        let mut directory = Directory::new(MemoryLookup::new());
+        let record = |issued_ms| {
+            SignedPresence::encode_at(
+                &secret,
+                topic,
+                None,
+                endpoint(&secret, 7_779),
+                issued_ms,
+                [6; 16],
+            )
+            .unwrap()
+        };
+        // From a clock two minutes ahead, and one three minutes behind.
+        for issued_ms in [wall + 120_000, wall - 180_000] {
+            let bytes = record(issued_ms);
+            assert!(directory.receive(&bytes, topic).is_err());
+            assert_eq!(
+                signed_order(&bytes, topic),
+                Some((secret.public(), (issued_ms, [6; 16])))
+            );
+        }
+        // Another topic, a forged signature, or garbage shows nobody.
+        let bytes = record(wall);
+        assert_eq!(signed_order(&bytes, TopicId::from_bytes([15; 32])), None);
+        let mut forged = bytes.to_vec();
+        let last = forged.len() - 1;
+        forged[last] ^= 1;
+        assert_eq!(signed_order(&forged, topic), None);
+        assert_eq!(signed_order(b"not a record", topic), None);
     }
 
     #[test]
@@ -700,7 +774,7 @@ mod tests {
         assert!(SignedPresence::decode(&tampered, topic, unix_timestamp_ms().unwrap()).is_err());
 
         let mut directory = Directory::new(MemoryLookup::new());
-        directory.receive(&bytes, topic).unwrap();
+        let _ = directory.receive(&bytes, topic).unwrap();
         assert!(directory.receive(&bytes, topic).is_err());
     }
 
@@ -787,7 +861,7 @@ mod tests {
         for (secret, port) in [(&one, 1111), (&two, 2222)] {
             let bytes = SignedPresence::encode(secret, topic, Some("same"), endpoint(secret, port))
                 .unwrap();
-            directory.receive(&bytes, topic).unwrap();
+            let _ = directory.receive(&bytes, topic).unwrap();
         }
         assert!(directory
             .resolve("same")
@@ -1208,7 +1282,11 @@ mod tests {
         let mut directory = Directory::new(MemoryLookup::new());
         let bytes =
             SignedPresence::encode(&secret, topic, None, endpoint(&secret, 43_001)).unwrap();
-        let discovered = directory.receive(&bytes, topic).unwrap().1.unwrap();
+        let discovered = directory
+            .receive(&bytes, topic)
+            .unwrap()
+            .transition
+            .unwrap();
         let discovered = event_frame_value(discovered);
         assert_eq!(discovered["type"], "peer_discovered");
         assert_eq!(discovered["protocol_version"], 5);
