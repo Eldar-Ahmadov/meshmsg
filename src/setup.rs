@@ -316,7 +316,9 @@ impl BrokenReason {
 #[non_exhaustive]
 pub enum SetupErrorKind {
     /// [`init`] or [`join`] found committed state and `force` was not set.
-    /// Nothing was changed; setting `force` replaces the state.
+    /// Nothing was changed. Setting `force` replaces that state and
+    /// abandons its identity, whether the state is sound or
+    /// [`StateStatus::Broken`]; see there before offering it.
     AlreadyInitialized,
     /// The state lock is held, so the state cannot be changed. Its holder
     /// is a running node, in this process or a `meshmsg daemon`, or, for
