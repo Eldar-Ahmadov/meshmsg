@@ -287,12 +287,14 @@ pub enum BrokenReason {
     /// way.
     Inaccessible,
     /// The state was read and is not sound: a file is truncated, corrupt
-    /// or missing, or the files do not belong together. That last is also
-    /// what another process's forced [`init`] or [`join`] looks like for
-    /// the moment between its two file replacements, so inspect again
-    /// before concluding anything. Everything [`inspect`] cannot attribute
-    /// to another reason is here too, which may include state from a newer
-    /// meshmsg that changed without a version saying so.
+    /// or missing, or the files do not belong together. Another process's
+    /// [`init`] or [`join`] also looks like this for the moment between
+    /// its commit of config.json and its commit of alias.json: a first one
+    /// as a missing alias.json, a forced one as an alias.json that belongs
+    /// to the identity it is replacing. So inspect again before concluding
+    /// anything. Everything [`inspect`] cannot attribute to another reason
+    /// is here too, which may include state from a newer meshmsg that
+    /// changed without a version saying so.
     Invalid,
 }
 
@@ -1303,6 +1305,9 @@ mod tests {
         for (reason, check) in &invalid {
             assert_eq!(*reason, BrokenReason::Invalid, "{check}");
         }
+        // What the two kinds of commit by another process look like while
+        // config.json is committed and alias.json is not yet.
+        assert!(invalid[2].1.starts_with("alias.json is missing"));
         assert_eq!(
             invalid[5].1,
             "alias configuration does not match the selected identity"
