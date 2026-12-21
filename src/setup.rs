@@ -80,7 +80,10 @@ pub struct JoinOptions {
     pub state_dir: PathBuf,
     /// The invite token, exactly as [`StoredInvite::token`] or
     /// `meshmsg invite` produced it. It is stored verbatim. Anyone holding
-    /// it can join the topic, so `Debug` output leaves it out.
+    /// it can join the topic, so `Debug` output leaves it out. That only
+    /// keeps the token itself from being logged by accident and is not a
+    /// security boundary: `Debug` on other types prints the topic and
+    /// peer IDs, which together may let a reader join just as well.
     pub token: String,
     /// Publish this node's endpoint into its stored invite once it is
     /// online, as `--advertise-self` does, so that the invite it hands on
@@ -208,7 +211,8 @@ impl AliasSettings {
 pub struct StoredInvite {
     /// The token to give to a peer that should join, exactly as stored.
     /// Anyone holding it can join the topic, so `Debug` output leaves it
-    /// out.
+    /// out. As with [`JoinOptions::token`], that is not a security
+    /// boundary: treat logs that hold topic and peer IDs as sensitive.
     pub token: String,
     /// Whether this node publishes its endpoint into the invite when it
     /// comes online.
