@@ -329,7 +329,9 @@ pub enum SetupErrorKind {
     /// The directory holds no state: [`init`] or [`join`] has to run first.
     /// Every function that reads or changes existing state reports this.
     /// Those that change state take the state lock before they look, and
-    /// may have created the directory for it.
+    /// may have created the directory for it. A path that cannot be a
+    /// state directory at all, which [`inspect`] reports as
+    /// [`StateStatus::Broken`], is not this but [`SetupErrorKind::Other`].
     NotInitialized,
     /// The token given to [`join`] is not an invite this version can read.
     /// Nothing was changed.
@@ -382,6 +384,20 @@ impl SetupError {
             SetupErrorKind::Other
         };
         Self::new(kind, error)
+    }
+
+    /// An error from reading the state in `dir` without the state lock.
+    ///
+    /// A write never looks for state under a path it does not accept as
+    /// the state directory. A read does, and finds no config.json under a
+    /// path that is a file or a link leading nowhere. That is a path
+    /// [`inspect`] calls broken, not a directory waiting for [`init`].
+    fn from_read(dir: &Path, error: anyhow::Error) -> Self {
+        let mut error = Self::from_state(error);
+        if error.kind == SetupErrorKind::NotInitialized && state_dir_exists(dir).is_err() {
+            error.kind = SetupErrorKind::Other;
+        }
+        error
     }
 
     /// Which situation this is.
@@ -475,8 +491,9 @@ fn default_alias(hostname_alias: bool) -> Result<AliasConfig, SetupError> {
 ///
 /// This takes no lock and can be called while a node runs.
 pub fn invite(state_dir: impl AsRef<Path>) -> Result<Option<StoredInvite>, SetupError> {
+    let dir = state_dir.as_ref();
     let (state, secret) =
-        State::load_for_doctor(state_dir.as_ref()).map_err(SetupError::from_state)?;
+        State::load_for_doctor(dir).map_err(|error| SetupError::from_read(dir, error))?;
     let invite = state.validate().map_err(SetupError::from_state)?;
     let Some((token, invite)) = state.invite.zip(invite) else {
         return Ok(None);
@@ -496,9 +513,10 @@ pub fn invite(state_dir: impl AsRef<Path>) -> Result<Option<StoredInvite>, Setup
 ///
 /// This takes no lock and can be called while a node runs.
 pub fn alias(state_dir: impl AsRef<Path>) -> Result<AliasSettings, SetupError> {
-    load_summary(state_dir.as_ref())
+    let dir = state_dir.as_ref();
+    load_summary(dir)
         .map(|summary| summary.alias)
-        .map_err(SetupError::from_state)
+        .map_err(|error| SetupError::from_read(dir, error))
 }
 
 /// Makes `alias`, lowercased, the alias the node advertises, and enables
@@ -1139,6 +1157,9 @@ mod tests {
             "state path is not a directory".to_owned(),
         );
         assert_eq!(broken(&file), not_a_directory);
+        // Nothing can be read under it, but it is not waiting for `init`.
+        assert_eq!(alias(&file).unwrap_err().kind(), SetupErrorKind::Other);
+        assert_eq!(invite(&file).unwrap_err().kind(), SetupErrorKind::Other);
         assert!(init(init_options(&file)).is_err());
         assert!(start_offline(NodeOptions::new(&file)).await.is_err());
         fs::remove_file(file).unwrap();
@@ -1162,6 +1183,8 @@ mod tests {
             let dangling = unused_dir();
             symlink(unused_dir(), &dangling).unwrap();
             assert_eq!(broken(&dangling), not_a_directory);
+            assert_eq!(alias(&dangling).unwrap_err().kind(), SetupErrorKind::Other);
+            assert_eq!(invite(&dangling).unwrap_err().kind(), SetupErrorKind::Other);
             assert!(init(init_options(&dangling)).is_err());
             fs::remove_file(dangling).unwrap();
 
@@ -1307,6 +1330,9 @@ mod tests {
         // The write path agrees: no directory can be created over the link.
         let refused = init(init_options(&dangling)).unwrap_err();
         assert_eq!(refused.kind(), SetupErrorKind::Other, "{refused:#}");
+        // And so do the reads: this is not a directory waiting for `init`.
+        assert_eq!(alias(&dangling).unwrap_err().kind(), SetupErrorKind::Other);
+        assert_eq!(invite(&dangling).unwrap_err().kind(), SetupErrorKind::Other);
         let _ = fs::remove_dir(&dangling);
     }
 
