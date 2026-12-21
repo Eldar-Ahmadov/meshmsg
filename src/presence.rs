@@ -293,13 +293,19 @@ impl Directory {
         Ok(())
     }
 
-    /// Admits one signed record and returns the lifecycle event it causes, if
-    /// any. The caller must publish that event: its revision is already taken.
+    /// Admits one signed record and returns its signer with the lifecycle
+    /// event it causes, if any. The caller must publish that event: its
+    /// revision is already taken.
     #[must_use = "the lifecycle event's revision is already taken; publish it"]
-    pub(crate) fn receive(&mut self, bytes: &[u8], topic: TopicId) -> Result<Option<Event>> {
-        self.receive_at(bytes, topic, unix_timestamp_ms()?, Instant::now())
+    pub(crate) fn receive(
+        &mut self,
+        bytes: &[u8],
+        topic: TopicId,
+    ) -> Result<(PublicKey, Option<Event>)> {
+        self.admit_at(bytes, topic, unix_timestamp_ms()?, Instant::now())
     }
 
+    #[cfg(test)]
     fn receive_at(
         &mut self,
         bytes: &[u8],
@@ -307,6 +313,17 @@ impl Directory {
         wall_ms: u64,
         monotonic_now: Instant,
     ) -> Result<Option<Event>> {
+        self.admit_at(bytes, topic, wall_ms, monotonic_now)
+            .map(|(_, transition)| transition)
+    }
+
+    fn admit_at(
+        &mut self,
+        bytes: &[u8],
+        topic: TopicId,
+        wall_ms: u64,
+        monotonic_now: Instant,
+    ) -> Result<(PublicKey, Option<Event>)> {
         let payload = SignedPresence::decode(bytes, topic, wall_ms)?;
         let ordering = (payload.issued_ms, payload.id);
         if self
@@ -355,7 +372,7 @@ impl Directory {
         // MemoryLookup::add_endpoint_info merges direct addresses forever. Presence
         // records are snapshots, so replace this source's record in full instead.
         self.presence_lookup.set_endpoint_info(endpoint);
-        Ok(transition)
+        Ok((payload.sender, transition))
     }
 
     /// Expires overdue leases and returns their lifecycle events in key order.
@@ -603,6 +620,19 @@ mod tests {
             event,
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn an_admitted_record_names_its_signer() {
+        let secret = SecretKey::generate();
+        let topic = TopicId::from_bytes([13; 32]);
+        let mut directory = Directory::new(MemoryLookup::new());
+        let bytes = SignedPresence::encode(&secret, topic, None, endpoint(&secret, 7_778)).unwrap();
+        let (signer, transition) = directory.receive(&bytes, topic).unwrap();
+        assert_eq!(signer, secret.public());
+        assert!(matches!(transition, Some(Event::PeerDiscovered(_))));
+        // A refused record names nobody.
+        assert!(directory.receive(&bytes, topic).is_err());
     }
 
     #[test]
@@ -1133,7 +1163,7 @@ mod tests {
         let mut directory = Directory::new(MemoryLookup::new());
         let bytes =
             SignedPresence::encode(&secret, topic, None, endpoint(&secret, 43_001)).unwrap();
-        let discovered = directory.receive(&bytes, topic).unwrap().unwrap();
+        let discovered = directory.receive(&bytes, topic).unwrap().1.unwrap();
         let discovered = event_frame_value(discovered);
         assert_eq!(discovered["type"], "peer_discovered");
         assert_eq!(discovered["protocol_version"], 5);
