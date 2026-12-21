@@ -3,7 +3,8 @@
 //! Besides the `meshmsg` command line ([`entry`]), the library exposes the
 //! node itself for applications that embed it in-process: initialize a
 //! state directory or join it to a topic with [`setup`], start a [`Node`]
-//! on it with [`NodeOptions`], send it [`protocol::Request`]s, and read its
+//! on it with [`NodeOptions`] (a failed start is classified by
+//! [`StartFailure`]), send it [`protocol::Request`]s, and read its
 //! [`protocol::Event`]s from a [`Subscription`]. The request, response and
 //! event types are the local IPC protocol's, re-exported as [`protocol`].
 
@@ -31,7 +32,7 @@ mod presence;
 pub mod setup;
 
 pub use meshmsg_protocol as protocol;
-pub use node::{Node, NodeOptions, Subscription};
+pub use node::{Node, NodeOptions, StartFailure, Subscription};
 
 use anyhow::{Context, Result};
 use clap::Parser;

@@ -14,7 +14,10 @@ use super::{
     },
     runtime, Subscription,
 };
-use crate::ipc::server::{execute_request, LocalIpcTimeouts};
+use crate::{
+    config::{is_not_initialized, StateInUse},
+    ipc::server::{execute_request, LocalIpcTimeouts},
+};
 use anyhow::Result;
 use futures_util::FutureExt;
 use meshmsg_protocol::{PeerId, Request, RequestFrame, RequestId, Response};
@@ -78,6 +81,42 @@ impl NodeOptions {
     }
 }
 
+/// The reasons [`Node::start`] fails that an application is expected to
+/// handle itself rather than report.
+///
+/// `Node::start` fails with an `anyhow::Error`. [`StartFailure::of`] finds
+/// these reasons in it without reading its text, which stays what
+/// `meshmsg daemon` prints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum StartFailure {
+    /// The state lock is held. A node is already running on the state
+    /// directory, in this process or as a `meshmsg daemon`, or, for the
+    /// moment it takes, a [`setup`](crate::setup) call or `meshmsg`
+    /// command is changing the state.
+    StateInUse,
+    /// The state directory holds no state:
+    /// [`setup::init`](crate::setup::init) or
+    /// [`setup::join`](crate::setup::join) has to run first. The failed
+    /// start may have created the directory for its lock.
+    NotInitialized,
+}
+
+impl StartFailure {
+    /// Which of these reasons `error` is, if any. `error` is what
+    /// [`Node::start`] returned, with or without context added to it since.
+    /// `None` means a failure that only its text describes.
+    pub fn of(error: &anyhow::Error) -> Option<Self> {
+        if error.is::<StateInUse>() {
+            Some(Self::StateInUse)
+        } else if is_not_initialized(error) {
+            Some(Self::NotInitialized)
+        } else {
+            None
+        }
+    }
+}
+
 /// A handle on a running node.
 ///
 /// Handles are cheap to clone and can be used from any tokio task. The node
@@ -135,6 +174,9 @@ impl Node {
     ///
     /// No process signal handlers are installed. Dropping the returned future
     /// abandons startup; networking started so far is dropped, not closed.
+    ///
+    /// [`StartFailure::of`] tells whether a failure is the state being in
+    /// use or not initialized, the two an application handles itself.
     pub async fn start(options: NodeOptions) -> Result<Node> {
         let node = Self::start_with(options, std::future::pending::<()>(), |_| {}).await?;
         Ok(node.expect("startup without a cancellation source runs to completion"))
@@ -341,6 +383,7 @@ mod tests {
             contended.to_string().contains("state is in use"),
             "{contended:#}"
         );
+        assert_eq!(StartFailure::of(&contended), Some(StartFailure::StateInUse));
 
         let Response::Status(status) = node.request(Request::Status).await.unwrap() else {
             panic!("expected a status response")
@@ -508,6 +551,60 @@ mod tests {
         assert!(started.is_none());
         assert_no_local_ipc(&dir).await;
         drop(StateLock::acquire(&dir).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_start_on_missing_or_locked_state_is_recognized_without_its_text() {
+        let dir = std::env::temp_dir().join(format!(
+            "meshmsg-node-api-missing-{}",
+            rand::random::<u64>()
+        ));
+        // With and without a local endpoint, and whether the directory is
+        // absent or was created by the attempt before.
+        for serve_local_ipc in [false, true] {
+            let mut options = NodeOptions::new(&dir);
+            options.serve_local_ipc = serve_local_ipc;
+            let missing = start_offline(options).await.unwrap_err();
+            assert_eq!(
+                StartFailure::of(&missing),
+                Some(StartFailure::NotInitialized)
+            );
+            // The text is what `meshmsg daemon` has always printed.
+            assert!(
+                format!("{missing:#}").starts_with("config.json is missing: "),
+                "{missing:#}"
+            );
+            // An application's own context does not hide the reason.
+            let reported = missing.context("start the embedded node");
+            assert_eq!(
+                StartFailure::of(&reported),
+                Some(StartFailure::NotInitialized)
+            );
+        }
+
+        // Anything holding the state lock, not only a node.
+        let mut alias = AliasConfig::prepare(false).unwrap();
+        State::new_topic()
+            .save_new_with_alias(&dir, true, &mut alias)
+            .unwrap();
+        let lock = StateLock::acquire(&dir).unwrap();
+        let locked = start_offline(NodeOptions::new(&dir)).await.unwrap_err();
+        assert_eq!(StartFailure::of(&locked), Some(StartFailure::StateInUse));
+        assert_eq!(
+            format!("{locked:#}"),
+            "state is in use by a running meshmsg daemon"
+        );
+        drop(lock);
+
+        // State that lost a part is neither: only its text says what is wrong.
+        std::fs::remove_file(dir.join("alias.json")).unwrap();
+        let broken = start_offline(NodeOptions::new(&dir)).await.unwrap_err();
+        assert_eq!(StartFailure::of(&broken), None, "{broken:#}");
+        let mut options = NodeOptions::new(&dir);
+        options.max_attachment_bytes = 0;
+        let invalid = Node::start(options).await.unwrap_err();
+        assert_eq!(StartFailure::of(&invalid), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
