@@ -379,13 +379,20 @@ impl Daemon {
 }
 
 /// What the daemon loop owns once startup has completed.
+///
+/// Fields drop in declaration order, which is the order the daemon has
+/// always released them in: the command channel, the local IPC endpoint
+/// (socket file before listener), the daemon, and the state lock last. That
+/// holds even if the loop task is dropped before its first poll; once `run`
+/// has started, its locals keep the same order.
 pub(super) struct Started {
-    state_lock: StateLock,
-    daemon: Daemon,
-    /// Present when the node serves the local IPC endpoint.
-    local_ipc: Option<(LocalListener, LocalEndpointGuard)>,
-    command_tx: mpsc::Sender<DaemonCommand>,
     command_rx: mpsc::Receiver<DaemonCommand>,
+    command_tx: mpsc::Sender<DaemonCommand>,
+    /// Present, with `listener`, when the node serves the local IPC endpoint.
+    endpoint_guard: Option<LocalEndpointGuard>,
+    listener: Option<LocalListener>,
+    daemon: Daemon,
+    state_lock: StateLock,
 }
 
 impl Started {
@@ -473,34 +480,35 @@ pub(super) async fn start(
     let daemon = Daemon::new(dir, node, state, alias_config, invite.as_ref(), options).await?;
     // Expose IPC only after networking is ready, so clients never connect to a
     // socket whose daemon is still blocked during bootstrap.
-    let local_ipc = if options.serve_local_ipc {
-        Some(bind_local_endpoint(dir, &state_lock).await?)
+    let (listener, endpoint_guard) = if options.serve_local_ipc {
+        let (listener, endpoint_guard) = bind_local_endpoint(dir, &state_lock).await?;
+        (Some(listener), Some(endpoint_guard))
     } else {
-        None
+        (None, None)
     };
     on_ready(daemon.peer);
 
     let (command_tx, command_rx) = mpsc::channel(32);
     Ok(Some(Started {
-        state_lock,
-        daemon,
-        local_ipc,
-        command_tx,
         command_rx,
+        command_tx,
+        endpoint_guard,
+        listener,
+        daemon,
+        state_lock,
     }))
 }
 
 /// Runs the daemon loop until it is stopped, then shuts down. A change of
 /// `stop`, or its sender being dropped, stops it like a shutdown signal.
 pub(super) async fn run(started: Started, mut stop: watch::Receiver<bool>) -> Result<()> {
-    // Bind everything as locals in startup order so that an early error
-    // return drops them in the same order as when this was one function:
-    // the endpoint guard before the daemon, and the state lock last.
+    // Locals drop in reverse declaration order (the last binding of a tuple
+    // pattern first), so declaring them in reverse field order keeps the
+    // release order `Started` documents for every return from this function.
     let _state_lock = started.state_lock;
     let mut daemon = started.daemon;
-    let (mut listener, _endpoint_guard) = started.local_ipc.unzip();
-    let command_tx = started.command_tx;
-    let mut command_rx = started.command_rx;
+    let (mut listener, _endpoint_guard) = (started.listener, started.endpoint_guard);
+    let (command_tx, mut command_rx) = (started.command_tx, started.command_rx);
 
     let mut ipc_server = IpcServer::new();
     let mut presence = tokio::time::interval(presence::ANNOUNCE_INTERVAL);
