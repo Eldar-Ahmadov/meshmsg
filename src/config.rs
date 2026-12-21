@@ -90,22 +90,53 @@ pub fn prepare_state_dir(dir: &Path) -> Result<()> {
     fs::create_dir_all(dir).context("create state directory")?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::os::unix::fs::PermissionsExt;
         let metadata = fs::symlink_metadata(dir).context("inspect state directory")?;
-        anyhow::ensure!(
-            metadata.file_type().is_dir(),
-            "state path is not a directory"
-        );
-        // SAFETY: geteuid has no preconditions and only reads process credentials.
-        let effective_uid = unsafe { libc::geteuid() };
-        anyhow::ensure!(
-            metadata.uid() == effective_uid,
-            "state directory is not owned by the current user"
-        );
+        ensure_own_directory(&metadata)?;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
             .context("restrict state directory permissions")?;
     }
     Ok(())
+}
+
+/// What the state path itself has to be, given the metadata of the entry
+/// there, not of what a link there leads to.
+#[cfg(unix)]
+fn ensure_own_directory(metadata: &fs::Metadata) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    anyhow::ensure!(
+        metadata.file_type().is_dir(),
+        "state path is not a directory"
+    );
+    // SAFETY: geteuid has no preconditions and only reads process credentials.
+    let effective_uid = unsafe { libc::geteuid() };
+    anyhow::ensure!(
+        metadata.uid() == effective_uid,
+        "state directory is not owned by the current user"
+    );
+    Ok(())
+}
+
+/// Whether anything exists at `dir`, failing if what exists is not a
+/// directory [`prepare_state_dir`] accepts. This is that function for a
+/// caller that may only look: nothing is created and no permissions change.
+pub(crate) fn state_dir_exists(dir: &Path) -> Result<bool> {
+    // `prepare_state_dir` rejects a link on Unix. Elsewhere it only requires
+    // that creating the directory succeeds, which it does through a link.
+    #[cfg(unix)]
+    let metadata = fs::symlink_metadata(dir);
+    #[cfg(not(unix))]
+    let metadata = fs::metadata(dir);
+    let metadata = match metadata {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(anyhow::Error::new(error).context("inspect state directory")),
+    };
+    #[cfg(unix)]
+    ensure_own_directory(&metadata)?;
+    #[cfg(not(unix))]
+    anyhow::ensure!(metadata.is_dir(), "state path is not a directory");
+    Ok(true)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

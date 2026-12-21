@@ -23,7 +23,7 @@
 
 use crate::{
     alias::{AliasConfig, ValidAlias},
-    config::{is_not_initialized, State, StateAlreadyExists, StateInUse},
+    config::{is_not_initialized, state_dir_exists, State, StateAlreadyExists, StateInUse},
     ids::peer_id,
     invite::{configured_details, Invite},
 };
@@ -235,10 +235,14 @@ pub enum StateStatus {
     /// Nothing has been committed: the directory or its `config.json` does
     /// not exist. [`init`] and [`join`] do not need `force` here.
     Uninitialized,
-    /// The state passes the checks `meshmsg doctor` makes, which are the
-    /// ones [`Node::start`](crate::Node::start) makes of the identity,
-    /// topic, invite and alias before it starts networking. This does not
-    /// say whether a node is running on the directory right now.
+    /// A node can start as far as the stored state decides it. The
+    /// directory is one that [`Node::start`](crate::Node::start) and every
+    /// write accept (on Unix a real directory, not a link to one, owned by
+    /// this user), and the state in it passes the checks `meshmsg doctor`
+    /// makes, which are the ones `Node::start` makes of the identity,
+    /// topic, invite and alias. What only starting shows is not covered:
+    /// whether the state lock can be taken, which is to say whether a node
+    /// is already running, and whether the attachment store opens.
     Ready(StateSummary),
     /// State is there but fails those checks, for the reason given. A node
     /// will not start on it; [`init`] or [`join`] with `force` replaces it.
@@ -478,9 +482,17 @@ fn changed_alias(changed: anyhow::Result<AliasConfig>) -> Result<AliasSettings, 
 /// for [`Node::start`](crate::Node::start), or holds state that is broken.
 ///
 /// This only reads: it creates nothing, takes no lock, and can be called
-/// while a node runs.
+/// while a node runs. It is `meshmsg doctor` preceded by the conditions
+/// that writes put on the directory, which `doctor`, reading through a
+/// link to a state directory, does not apply.
 pub fn inspect(state_dir: impl AsRef<Path>) -> StateStatus {
     let dir = state_dir.as_ref();
+    // What every write and `Node::start` require of the directory itself.
+    match state_dir_exists(dir) {
+        Ok(true) => {}
+        Ok(false) => return StateStatus::Uninitialized,
+        Err(error) => return StateStatus::Broken(error),
+    }
     let state = match State::load(dir) {
         Ok(state) => state,
         // Only a genuinely absent directory entry reads as missing: a
@@ -1038,6 +1050,56 @@ mod tests {
             assert_eq!(kept.kind(), SetupErrorKind::AlreadyInitialized);
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `inspect` answers for what can be done with the path it is given, so
+    /// it applies the conditions that writes and a starting node put on the
+    /// directory itself.
+    #[tokio::test]
+    async fn a_path_no_write_or_node_accepts_is_not_ready() {
+        let real = unused_dir();
+        let created = init(init_options(&real)).unwrap();
+
+        // A regular file where the directory should be.
+        let file = unused_dir();
+        fs::write(&file, b"").unwrap();
+        assert_eq!(broken(&file), "state path is not a directory");
+        assert!(init(init_options(&file)).is_err());
+        assert!(start_offline(NodeOptions::new(&file)).await.is_err());
+        fs::remove_file(file).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, MetadataExt};
+            // A link to sound state: reads go through it, as `meshmsg
+            // doctor` does, but no write and no node will use it.
+            let link = unused_dir();
+            symlink(&real, &link).unwrap();
+            assert_eq!(alias(&link).unwrap(), created.alias);
+            let written = set_alias(&link, "node-1").unwrap_err();
+            assert_eq!(format!("{written:#}"), "state path is not a directory");
+            let started = start_offline(NodeOptions::new(&link)).await.unwrap_err();
+            assert_eq!(format!("{started:#}"), "state path is not a directory");
+            assert_eq!(broken(&link), "state path is not a directory");
+            fs::remove_file(link).unwrap();
+
+            // A link to nothing is an entry, not an absent directory.
+            let dangling = unused_dir();
+            symlink(unused_dir(), &dangling).unwrap();
+            assert_eq!(broken(&dangling), "state path is not a directory");
+            assert!(init(init_options(&dangling)).is_err());
+            fs::remove_file(dangling).unwrap();
+
+            // Someone else's directory, unless these tests run as its owner.
+            if fs::metadata("/").unwrap().uid() != fs::metadata(&real).unwrap().uid() {
+                assert_eq!(
+                    broken(Path::new("/")),
+                    "state directory is not owned by the current user"
+                );
+            }
+        }
+        assert_eq!(ready(&real), created);
+        fs::remove_dir_all(real).unwrap();
     }
 
     #[test]
