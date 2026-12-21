@@ -121,21 +121,31 @@ fn ensure_own_directory(metadata: &fs::Metadata) -> Result<()> {
 /// directory [`prepare_state_dir`] accepts. This is that function for a
 /// caller that may only look: nothing is created and no permissions change.
 pub(crate) fn state_dir_exists(dir: &Path) -> Result<bool> {
-    // `prepare_state_dir` rejects a link on Unix. Elsewhere it only requires
-    // that creating the directory succeeds, which it does through a link.
-    #[cfg(unix)]
-    let metadata = fs::symlink_metadata(dir);
-    #[cfg(not(unix))]
-    let metadata = fs::metadata(dir);
-    let metadata = match metadata {
-        Ok(metadata) => metadata,
+    // The entry itself, not what a link there leads to: a link that leads
+    // nowhere is still an entry, and no directory can be created in its
+    // place.
+    let entry = match fs::symlink_metadata(dir) {
+        Ok(entry) => entry,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(anyhow::Error::new(error).context("inspect state directory")),
     };
     #[cfg(unix)]
-    ensure_own_directory(&metadata)?;
+    ensure_own_directory(&entry)?;
+    // Elsewhere `prepare_state_dir` only requires that creating the
+    // directory succeeds. Over an existing entry it does if the entry is a
+    // directory or a link that leads to one.
     #[cfg(not(unix))]
-    anyhow::ensure!(metadata.is_dir(), "state path is not a directory");
+    match fs::metadata(dir) {
+        Ok(target) => anyhow::ensure!(target.is_dir(), "state path is not a directory"),
+        Err(error) if entry.file_type().is_symlink() => {
+            return Err(
+                anyhow::Error::new(error).context("state path is a link that cannot be followed")
+            )
+        }
+        // The entry went away between the two looks.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(anyhow::Error::new(error).context("inspect state directory")),
+    }
     Ok(true)
 }
 

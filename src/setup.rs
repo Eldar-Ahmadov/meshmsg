@@ -1294,6 +1294,22 @@ mod tests {
         }
     }
 
+    /// Where a link to a directory is accepted, one that leads nowhere is
+    /// still an entry in the way, not an absent directory.
+    #[cfg(windows)]
+    #[test]
+    fn a_directory_link_that_leads_nowhere_is_broken_not_uninitialized() {
+        use std::os::windows::fs::symlink_dir;
+        let dangling = unused_dir();
+        symlink_dir(unused_dir(), &dangling).unwrap();
+        let (reason, check) = broken(&dangling);
+        assert_eq!(reason, BrokenReason::Inaccessible, "{check}");
+        // The write path agrees: no directory can be created over the link.
+        let refused = init(init_options(&dangling)).unwrap_err();
+        assert_eq!(refused.kind(), SetupErrorKind::Other, "{refused:#}");
+        let _ = fs::remove_dir(&dangling);
+    }
+
     #[test]
     fn a_setup_error_prints_like_the_failure_it_classifies() {
         let failure = || anyhow::Error::new(StateInUse).context("commit the new identity");
