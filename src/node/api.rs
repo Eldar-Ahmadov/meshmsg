@@ -300,7 +300,7 @@ mod tests {
     //! skip only the wait for relay connectivity, so no internet is needed.
 
     use super::*;
-    use crate::{alias::AliasConfig, config::State, config::StateLock};
+    use crate::{alias::AliasConfig, config::State, config::StateLock, node::start_offline};
     use meshmsg_protocol::{BroadcastBody, ErrorCode, Event, OperationId, Outcome};
     use std::{path::Path, time::Duration};
 
@@ -315,12 +315,6 @@ mod tests {
             .save_new_with_alias(&dir, false, &mut alias)
             .unwrap();
         dir
-    }
-
-    async fn start_offline(options: NodeOptions) -> Result<Node> {
-        runtime::OFFLINE_STARTUP
-            .scope((), Node::start(options))
-            .await
     }
 
     async fn next_event(subscription: &mut Subscription) -> Option<Event> {

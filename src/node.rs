@@ -14,3 +14,12 @@ pub(crate) use common::{
     DEFAULT_MIN_FREE_SPACE_BYTES,
 };
 pub use subscription::Subscription;
+
+/// [`Node::start`] without the wait for relay connectivity, so that tests
+/// anywhere in the crate can run a node with no internet access.
+#[cfg(test)]
+pub(crate) async fn start_offline(options: NodeOptions) -> anyhow::Result<Node> {
+    runtime::OFFLINE_STARTUP
+        .scope((), Node::start(options))
+        .await
+}

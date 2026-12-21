@@ -507,11 +507,20 @@ fn summarize(dir: &Path, state: State) -> anyhow::Result<StateSummary> {
 #[cfg(test)]
 mod tests {
     //! These prepare state directories the way an embedding application
-    //! does, with this module's public functions. The only other thing they
-    //! reach for is a fixture: an invite that is full.
+    //! does, with this module's public functions, and run nodes on them
+    //! through [`Node`]'s public API. The only other things they reach for
+    //! are fixtures: `start_offline`, which lets a node start without
+    //! internet access, an invite that is full, and files damaged on disk.
 
     use super::*;
-    use std::fs;
+    use crate::{
+        node::start_offline,
+        protocol::{Event, Request, Response, Status},
+        Node, NodeOptions,
+    };
+    use std::{fs, time::Duration};
+
+    const DEADLINE: Duration = Duration::from_secs(30);
 
     /// A state directory path that does not exist yet.
     fn unused_dir() -> PathBuf {
@@ -539,6 +548,27 @@ mod tests {
         }
     }
 
+    fn broken(dir: &Path) -> String {
+        match inspect(dir) {
+            StateStatus::Broken(error) => format!("{error:#}"),
+            other => panic!("expected broken state, got {other:?}"),
+        }
+    }
+
+    async fn status(node: &Node) -> Status {
+        match node.request(Request::Status).await.unwrap() {
+            Response::Status(status) => status,
+            other => panic!("expected a status response, got {other:?}"),
+        }
+    }
+
+    async fn stop(node: Node) {
+        tokio::time::timeout(DEADLINE, node.stop())
+            .await
+            .expect("the node stops within the deadline")
+            .unwrap();
+    }
+
     /// An invite that lists as many bootstrap peers as an invite can hold.
     fn full_invite_token() -> String {
         Invite {
@@ -548,6 +578,136 @@ mod tests {
                 .collect(),
         }
         .to_string()
+    }
+
+    #[tokio::test]
+    async fn a_node_starts_on_initialized_state_as_the_peer_and_topic_setup_reported() {
+        let dir = unused_dir();
+        assert!(matches!(inspect(&dir), StateStatus::Uninitialized));
+        assert!(!dir.exists(), "inspecting creates nothing");
+
+        let created = init(init_options(&dir)).unwrap();
+        assert!(created.advertises_self);
+        assert!(!created.has_invite && !created.self_advertised);
+        assert_eq!(created.bootstrap_peer_count, 0);
+        assert_eq!(ready(&dir), created);
+        // No node has come online yet, so there is no invite to hand out.
+        assert_eq!(invite(&dir).unwrap(), None);
+
+        // What an Android application does: nothing was captured from the
+        // OS, and the application names the node itself.
+        assert_eq!(
+            (created.alias.enabled, created.alias.hostname.as_deref()),
+            (false, None)
+        );
+        assert_eq!(created.alias.effective(), None);
+        let named = set_alias(&dir, "My-Phone").unwrap();
+        assert!(named.enabled);
+        assert_eq!(named.custom.as_deref(), Some("my-phone"));
+        assert_eq!(
+            (named.hostname.as_deref(), named.effective()),
+            (None, Some("my-phone"))
+        );
+        assert_eq!(alias(&dir).unwrap(), named);
+
+        let node = start_offline(NodeOptions::new(&dir)).await.unwrap();
+        let running = status(&node).await;
+        assert_eq!((running.peer, running.topic), (created.peer, created.topic));
+        assert_eq!(
+            running.alias.as_ref().map(|alias| alias.as_str()),
+            Some("my-phone")
+        );
+        let mut subscription = node.subscribe().await.unwrap();
+        match tokio::time::timeout(DEADLINE, subscription.next())
+            .await
+            .unwrap()
+        {
+            Some(Event::Connected(connected)) => assert_eq!(connected.peer, created.peer),
+            other => panic!("expected connected first, got {other:?}"),
+        }
+
+        // Starting wrote the invite, and it lists this node. Reading the
+        // state needs no lock, so it works beside the running node.
+        let stored = invite(&dir)
+            .unwrap()
+            .expect("a started node stored its invite");
+        assert!(stored.advertises_self && stored.self_advertised);
+        assert_eq!(stored.bootstrap_peer_count, 1);
+        let found = ready(&dir);
+        assert_eq!((found.peer, found.topic), (created.peer, created.topic));
+        assert!(found.has_invite && found.self_advertised);
+        assert_eq!((found.bootstrap_peer_count, &found.alias), (1, &named));
+        assert_eq!(alias(&dir).unwrap(), named);
+
+        // Changing the state needs the lock the node holds: every change
+        // is refused, and none takes place.
+        let mut replace = init_options(&dir);
+        replace.force = true;
+        let mut rejoin = join_options(&dir, &stored.token);
+        rejoin.force = true;
+        for refused in [
+            set_alias(&dir, "renamed").unwrap_err(),
+            clear_alias(&dir).unwrap_err(),
+            init(init_options(&dir)).unwrap_err(),
+            init(replace).unwrap_err(),
+            join(rejoin).unwrap_err(),
+        ] {
+            assert_eq!(refused.kind(), SetupErrorKind::StateInUse, "{refused:#}");
+        }
+        assert_eq!(ready(&dir), found);
+        stop(node).await;
+
+        // A stopped node's alias can change, and its next start uses it.
+        let cleared = clear_alias(&dir).unwrap();
+        assert_eq!((cleared.enabled, cleared.effective()), (false, None));
+        let node = start_offline(NodeOptions::new(&dir)).await.unwrap();
+        let running = status(&node).await;
+        assert_eq!((running.peer, running.topic), (created.peer, created.topic));
+        assert_eq!((&running.alias, running.alias_enabled), (&None, false));
+        stop(node).await;
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_second_directory_joins_the_topic_from_the_first_ones_invite() {
+        let first = unused_dir();
+        let created = init(init_options(&first)).unwrap();
+        let node = start_offline(NodeOptions::new(&first)).await.unwrap();
+        let token = invite(&first)
+            .unwrap()
+            .expect("a started node stored its invite")
+            .token;
+
+        let second = unused_dir();
+        let joined = join(join_options(&second, &token)).unwrap();
+        assert_eq!(joined.topic, created.topic);
+        assert_ne!(joined.peer, created.peer);
+        assert!(joined.has_invite);
+        assert!(!joined.advertises_self && !joined.self_advertised);
+        assert_eq!(joined.bootstrap_peer_count, 1);
+        assert_eq!(ready(&second), joined);
+        // The token is kept as it was issued, ready to be handed on.
+        let stored = invite(&second).unwrap().unwrap();
+        assert_eq!(stored.token, token);
+        assert!(!stored.advertises_self && !stored.self_advertised);
+        assert_eq!(stored.bootstrap_peer_count, 1);
+
+        // Joining again keeps the identity unless replacing is asked for.
+        let again = join(join_options(&second, &token)).unwrap_err();
+        assert_eq!(again.kind(), SetupErrorKind::AlreadyInitialized);
+        assert_eq!(ready(&second), joined);
+        let mut options = join_options(&second, &token);
+        options.force = true;
+        options.advertise_self = true;
+        let rejoined = join(options).unwrap();
+        assert_eq!(rejoined.topic, created.topic);
+        assert_ne!(rejoined.peer, joined.peer);
+        assert!(rejoined.advertises_self && !rejoined.self_advertised);
+        assert_eq!(ready(&second), rejoined);
+
+        stop(node).await;
+        fs::remove_dir_all(first).unwrap();
+        fs::remove_dir_all(second).unwrap();
     }
 
     #[test]
@@ -705,6 +865,42 @@ mod tests {
                 fs::remove_dir_all(dir).unwrap();
             }
         }
+    }
+
+    #[tokio::test]
+    async fn inspect_tells_missing_state_from_state_no_node_can_start_on() {
+        let dir = unused_dir();
+        fs::create_dir(&dir).unwrap();
+        assert!(matches!(inspect(&dir), StateStatus::Uninitialized));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+
+        // The alias selection is part of the state a node needs.
+        init(init_options(&dir)).unwrap();
+        fs::remove_file(dir.join("alias.json")).unwrap();
+        assert!(broken(&dir).contains("alias.json is missing"));
+        assert!(start_offline(NodeOptions::new(&dir)).await.is_err());
+
+        // Broken state is still state: only an explicit replacement removes it.
+        fs::write(dir.join("config.json"), b"{\"schema_version\":1").unwrap();
+        assert!(broken(&dir).contains("could not parse config.json"));
+        assert!(start_offline(NodeOptions::new(&dir)).await.is_err());
+        let kept = init(init_options(&dir)).unwrap_err();
+        assert_eq!(kept.kind(), SetupErrorKind::AlreadyInitialized);
+        let mut options = init_options(&dir);
+        options.force = true;
+        let replaced = init(options).unwrap();
+        assert_eq!(ready(&dir), replaced);
+
+        // A name that is taken is not an absent one, even if it leads nowhere.
+        #[cfg(unix)]
+        {
+            fs::remove_file(dir.join("config.json")).unwrap();
+            std::os::unix::fs::symlink(dir.join("nowhere"), dir.join("config.json")).unwrap();
+            assert!(broken(&dir).contains("could not read config.json"));
+            let kept = init(init_options(&dir)).unwrap_err();
+            assert_eq!(kept.kind(), SetupErrorKind::AlreadyInitialized);
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
