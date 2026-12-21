@@ -293,7 +293,6 @@ mod tests {
         // Simulate a crash after config.json replacement but before alias.json
         // replacement by using the test-only state helper.
         let new_peer = State::new_topic().save_new(&dir, true).unwrap();
-        let new_peer = PublicKey::from_str(&new_peer).unwrap();
         let error = AliasConfig::load_for_identity(&dir, new_peer).unwrap_err();
         assert!(error.to_string().contains("does not match"));
         fs::remove_dir_all(dir).unwrap();

@@ -44,7 +44,7 @@ impl StateLock {
             let lock_contended = error.kind() == std::io::ErrorKind::WouldBlock
                 || (cfg!(windows) && error.raw_os_error() == Some(33));
             if lock_contended {
-                anyhow::anyhow!("state is in use by a running meshmsg daemon")
+                anyhow::Error::new(StateInUse)
             } else {
                 anyhow::Error::new(error).context("lock meshmsg state")
             }
@@ -61,6 +61,19 @@ impl Drop for StateLock {
         let _ = fs2::FileExt::unlock(&self._file);
     }
 }
+
+/// A running node holds the state lock. Typed so that callers can recognize
+/// it; it prints the text this failure has always had.
+#[derive(Debug)]
+pub(crate) struct StateInUse;
+
+impl std::fmt::Display for StateInUse {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "state is in use by a running meshmsg daemon")
+    }
+}
+
+impl std::error::Error for StateInUse {}
 
 pub fn prepare_state_dir(dir: &Path) -> Result<()> {
     fs::create_dir_all(dir).context("create state directory")?;
@@ -205,31 +218,36 @@ impl State {
     /// Current state is immutable while the daemon runs and can be diagnosed lock-free.
     pub fn load_for_doctor(dir: &Path) -> Result<(Self, SecretKey)> {
         let state = Self::load(dir)?;
-        let secret = load_bound_secret(
+        let secret = state.load_identity(dir)?;
+        Ok((state, secret))
+    }
+
+    /// The identity this state selects, for a state that `load` returned.
+    pub fn load_identity(&self, dir: &Path) -> Result<SecretKey> {
+        load_bound_secret(
             dir,
-            state
-                .identity
+            self.identity
                 .as_ref()
                 .context("identity binding missing from config.json")?,
-        )?;
-        Ok((state, secret))
+        )
     }
 
     /// Test helper for committing state without alias metadata.
     #[cfg(test)]
-    pub fn save_new(&self, dir: &Path, force: bool) -> Result<String> {
+    pub fn save_new(&self, dir: &Path, force: bool) -> Result<PublicKey> {
         self.save_new_inner(dir, force, None)
     }
 
     /// Commit identity/state and its separately stored alias selection under
     /// one state lock. alias.json is identity-bound, so a crash between the two
     /// atomic renames fails closed instead of reusing a stale enabled alias.
+    /// Returns the public key of the identity it generated.
     pub fn save_new_with_alias(
         &self,
         dir: &Path,
         force: bool,
         alias: &mut AliasConfig,
-    ) -> Result<String> {
+    ) -> Result<PublicKey> {
         self.save_new_inner(dir, force, Some(alias))
     }
 
@@ -238,18 +256,18 @@ impl State {
         dir: &Path,
         force: bool,
         alias: Option<&mut AliasConfig>,
-    ) -> Result<String> {
+    ) -> Result<PublicKey> {
         let lock = StateLock::acquire(dir)?;
         let secret = SecretKey::generate();
         let generation = new_generation();
         write_generation(dir, &generation, &secret)?;
         fault("after_identity_install")?;
-        let public_key = secret.public().to_string();
+        let public_key = secret.public();
         let mut committed = self.clone();
         committed.identity = Some(IdentityBinding {
             version: IDENTITY_VERSION,
             generation,
-            public_key: public_key.clone(),
+            public_key: public_key.to_string(),
         });
         if force {
             committed.save(dir, &lock)?;
@@ -258,7 +276,7 @@ impl State {
             atomic_write_new(dir, CONFIG_NAME, &encoded, 0o600)?;
         }
         if let Some(alias) = alias {
-            alias.bind_identity(secret.public());
+            alias.bind_identity(public_key);
             alias.install_locked(dir, &lock)?;
         }
         Ok(public_key)
@@ -341,10 +359,11 @@ fn read_secret(path: &Path) -> Result<SecretKey> {
     Ok(SecretKey::from_bytes(&bytes))
 }
 
+/// Committed state is already there and replacing it was not requested.
 #[derive(Debug)]
-struct NoReplaceCollision;
+pub(crate) struct StateAlreadyExists;
 
-impl std::fmt::Display for NoReplaceCollision {
+impl std::fmt::Display for StateAlreadyExists {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             formatter,
@@ -353,7 +372,7 @@ impl std::fmt::Display for NoReplaceCollision {
     }
 }
 
-impl std::error::Error for NoReplaceCollision {}
+impl std::error::Error for StateAlreadyExists {}
 
 /// Decides, per named fault boundary, what happens there to a state commit.
 #[cfg(test)]
@@ -422,7 +441,7 @@ fn atomic_install(
                 if error.kind() == std::io::ErrorKind::AlreadyExists
                     || fs::symlink_metadata(&destination).is_ok()
                 {
-                    return Err(NoReplaceCollision.into());
+                    return Err(StateAlreadyExists.into());
                 }
                 return Err(error.into());
             }
@@ -591,7 +610,7 @@ mod tests {
         let (loaded, secret) = load_bundle(&dir).unwrap();
         assert_ne!(replacement_peer, original_peer);
         assert_eq!(loaded.topic, replacement.topic);
-        assert_eq!(secret.public().to_string(), replacement_peer);
+        assert_eq!(secret.public(), replacement_peer);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -763,7 +782,7 @@ mod tests {
 
         assert!(error.to_string().contains("injected failure"));
         assert_eq!(loaded.topic, old.topic);
-        assert_eq!(secret.public().to_string(), old_peer);
+        assert_eq!(secret.public(), old_peer);
         fs::remove_dir_all(dir).unwrap();
     }
 

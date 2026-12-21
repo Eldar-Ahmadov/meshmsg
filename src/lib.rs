@@ -107,7 +107,7 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Init { force, no_alias } => {
             let mut alias = AliasConfig::prepare(!no_alias)?;
             let state = State::new_topic();
-            let peer = state.save_new_with_alias(&dir, force, &mut alias)?;
+            let peer = ids::peer_id(state.save_new_with_alias(&dir, force, &mut alias)?);
             cli::print_result(
                 cli.json,
                 "initialized",
@@ -331,7 +331,7 @@ fn save_joined_state(
     advertise_self: bool,
     force: bool,
     alias: &mut AliasConfig,
-) -> Result<(State, String, usize)> {
+) -> Result<(State, meshmsg_protocol::PeerId, usize)> {
     // A newly generated identity cannot already be in this invite. Check before
     // save_new creates an identity generation or replaces committed state.
     if advertise_self {
@@ -339,7 +339,7 @@ fn save_joined_state(
     }
     let bootstrap_peer_count = invite.bootstrap_peers.len();
     let state = State::from_invite(token, invite, advertise_self);
-    let peer = state.save_new_with_alias(dir, force, alias)?;
+    let peer = ids::peer_id(state.save_new_with_alias(dir, force, alias)?);
     Ok((state, peer, bootstrap_peer_count))
 }
 
