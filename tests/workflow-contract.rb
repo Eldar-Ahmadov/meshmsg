@@ -155,6 +155,7 @@ def validate(ci, verification, release, inventory)
     [600, "bash", "tests/integration-attachments.sh", "{BIN}"],
     [600, "bash", "tests/integration-direct-messages.sh", "{BIN}"],
     [600, "bash", "tests/integration-idempotency.sh", "{BIN}"],
+    [1200, "bash", "tests/integration-bootstrap-restart.sh", "{BIN}"],
     [60, "bash", "tests/integration-installer.sh", "{BIN}"]
   ]
   assert(inventory == expected_inventory, "parsed Linux integration inventory changed unexpectedly")

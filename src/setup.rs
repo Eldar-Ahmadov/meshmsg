@@ -23,7 +23,10 @@
 
 use crate::{
     alias::{AliasConfig, ValidAlias},
-    config::{is_not_initialized, state_dir_exists, State, StateAlreadyExists, StateInUse},
+    config::{
+        is_not_initialized, state_dir_exists, ReplacedIdentity, State, StateAlreadyExists,
+        StateInUse,
+    },
     ids::peer_id,
     invite::{configured_details, Invite},
     persistent::{PersistentError, PersistentErrorKind},
@@ -342,6 +345,15 @@ pub enum SetupErrorKind {
     /// lists as many bootstrap peers as an invite can hold. Nothing was
     /// changed; joining without `advertise_self` works.
     InviteFull,
+    /// [`join`] was asked to replace committed state with an invite that
+    /// lists no bootstrap peer but this node's current identity, as the
+    /// node's own invite does when it is the topic's only bootstrap peer.
+    /// Joining would replace that identity with a new one and leave the
+    /// node no peer to connect to. Nothing was changed. The node does not
+    /// need to join its own topic again: starting it is enough, as long as
+    /// its identity's secret key file is intact, which the error's text
+    /// says.
+    OwnInvite,
     /// The alias given to [`set_alias`] is not a valid alias: 1 to 63 ASCII
     /// letters, digits and hyphens, starting and ending with a letter or
     /// digit. Nothing was changed.
@@ -378,6 +390,8 @@ impl SetupError {
     fn from_state(error: anyhow::Error) -> Self {
         let kind = if error.is::<StateAlreadyExists>() {
             SetupErrorKind::AlreadyInitialized
+        } else if error.is::<OwnInvite>() {
+            SetupErrorKind::OwnInvite
         } else if error.is::<StateInUse>() {
             SetupErrorKind::StateInUse
         } else if is_not_initialized(&error) {
@@ -450,8 +464,8 @@ pub fn init(options: InitOptions) -> Result<StateSummary, SetupError> {
 /// Nothing is contacted: whether the bootstrap peers are reachable shows
 /// when a node starts. Fails with [`SetupErrorKind::InvalidInvite`],
 /// [`SetupErrorKind::InviteFull`], [`SetupErrorKind::AlreadyInitialized`],
-/// [`SetupErrorKind::StateInUse`] or [`SetupErrorKind::HostnameUnusable`]
-/// in the situations those describe.
+/// [`SetupErrorKind::OwnInvite`], [`SetupErrorKind::StateInUse`] or
+/// [`SetupErrorKind::HostnameUnusable`] in the situations those describe.
 pub fn join(options: JoinOptions) -> Result<StateSummary, SetupError> {
     let JoinOptions {
         state_dir,
@@ -472,11 +486,62 @@ pub fn join(options: JoinOptions) -> Result<StateSummary, SetupError> {
             .map_err(|error| SetupError::new(SetupErrorKind::InviteFull, error))?;
     }
     let state = State::from_invite(token, &invite, advertise_self);
+    // Replacing the identity is what `force` asks for, so only that
+    // identity is judged, under the state lock and before anything is written.
     let identity = state
-        .save_new_with_alias(&state_dir, force, &mut alias)
+        .save_replacing_with_alias(&state_dir, force, &mut alias, |replaced| {
+            let ReplacedIdentity {
+                public_key,
+                key_usable,
+            } = replaced;
+            if invite
+                .bootstrap_peers
+                .iter()
+                .all(|peer| peer.id == public_key)
+            {
+                return Err(OwnInvite { key_usable }.into());
+            }
+            Ok(())
+        })
         .map_err(SetupError::from_state)?;
     Ok(StateSummary::new(identity, &state, Some(&invite), &alias))
 }
+
+/// The invite given to a forced [`join`] lists only the identity it would
+/// replace.
+#[derive(Debug)]
+struct OwnInvite {
+    /// Whether that identity's secret key file is there and matches, so that
+    /// the node can simply be started.
+    key_usable: bool,
+}
+
+impl fmt::Display for OwnInvite {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "the invite only lists this node's own current identity as a bootstrap peer; \
+             joining would replace that identity and leave no peer to connect to. \
+             Nothing was changed: "
+        )?;
+        if self.key_usable {
+            write!(
+                f,
+                "run `meshmsg daemon` instead, as an existing node does not need to \
+                 re-join its own topic"
+            )
+        } else {
+            write!(
+                f,
+                "that identity's secret key file is missing or does not match config.json \
+                 (`meshmsg doctor` says which), so restore it from a backup to start this \
+                 node again, or join with an invite that lists another peer"
+            )
+        }
+    }
+}
+
+impl std::error::Error for OwnInvite {}
 
 /// Captures the alias selection for new state before anything is replaced.
 fn default_alias(hostname_alias: bool) -> Result<AliasConfig, SetupError> {
@@ -820,6 +885,118 @@ mod tests {
         fs::remove_dir_all(second).unwrap();
     }
 
+    /// The files of `dir` that hold its identity, topic and alias, by name.
+    fn state_files(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut files: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| {
+                name == "config.json"
+                    || name == "alias.json"
+                    || (name.starts_with(".secret-") && name.ends_with(".key"))
+            })
+            .map(|name| {
+                let contents = fs::read(dir.join(&name)).unwrap();
+                (name, contents)
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    #[tokio::test]
+    async fn joining_with_the_nodes_own_invite_is_refused_before_anything_is_replaced() {
+        let dir = unused_dir();
+        init(init_options(&dir)).unwrap();
+        let node = start_offline(NodeOptions::new(&dir)).await.unwrap();
+        let own = invite(&dir)
+            .unwrap()
+            .expect("a started node stored its invite");
+        stop(node).await;
+        assert!(own.self_advertised && own.bootstrap_peer_count == 1);
+        let found = ready(&dir);
+        let files = state_files(&dir);
+        assert_eq!(files.len(), 3, "{files:?}");
+        let entries = fs::read_dir(&dir).unwrap().count();
+
+        for advertise_self in [false, true] {
+            let mut rejoin = join_options(&dir, &own.token);
+            rejoin.force = true;
+            rejoin.advertise_self = advertise_self;
+            let refused = join(rejoin).unwrap_err();
+            assert_eq!(refused.kind(), SetupErrorKind::OwnInvite, "{refused:#}");
+            let text = format!("{:#}", anyhow::Error::new(refused));
+            for said in [
+                "only lists this node's own current identity",
+                "replace that identity and leave no peer to connect to",
+                "run `meshmsg daemon`",
+            ] {
+                assert!(text.contains(said), "{text}");
+            }
+            assert_eq!(state_files(&dir), files);
+            // Nothing else appeared either, such as a new identity generation.
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), entries);
+            assert_eq!(ready(&dir), found);
+        }
+        // With its key file gone the node cannot simply be started, and the
+        // refusal says what to do instead.
+        let (key_name, key) = files
+            .iter()
+            .find(|(name, _)| name.ends_with(".key"))
+            .cloned()
+            .unwrap();
+        fs::remove_file(dir.join(&key_name)).unwrap();
+        let mut rejoin = join_options(&dir, &own.token);
+        rejoin.force = true;
+        let refused = join(rejoin).unwrap_err();
+        assert_eq!(refused.kind(), SetupErrorKind::OwnInvite, "{refused:#}");
+        let text = format!("{refused:#}");
+        assert!(
+            text.contains("secret key file is missing or does not match")
+                && text.contains("restore it from a backup")
+                && !text.contains("run `meshmsg daemon`"),
+            "{text}"
+        );
+        let names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), entries - 1, "{names:?}");
+        fs::write(dir.join(&key_name), key).unwrap();
+        assert_eq!(state_files(&dir), files);
+
+        // Without `force` the refusal is the one it has always been.
+        // (It has always left the identity generation it made behind.)
+        let unforced = join(join_options(&dir, &own.token)).unwrap_err();
+        assert_eq!(unforced.kind(), SetupErrorKind::AlreadyInitialized);
+
+        // The node starts again as it was.
+        let node = start_offline(NodeOptions::new(&dir)).await.unwrap();
+        assert_eq!(status(&node).await.peer, found.peer);
+        stop(node).await;
+
+        // An invite that lists another peer beside this node leaves that
+        // peer to dial, and a directory without this identity has nothing
+        // to protect: both join as before.
+        let mut shared: Invite = own.token.parse().unwrap();
+        shared.bootstrap_peers.push(iroh::EndpointAddr::new(
+            iroh::SecretKey::generate().public(),
+        ));
+        let mut options = join_options(&dir, &shared.to_string());
+        options.force = true;
+        let replaced = join(options).unwrap();
+        assert_ne!(replaced.peer, found.peer);
+        assert_eq!(replaced.bootstrap_peer_count, 2);
+        let fresh = unused_dir();
+        let joined = join(join_options(&fresh, &own.token)).unwrap();
+        assert_eq!(
+            (joined.topic, joined.bootstrap_peer_count),
+            (found.topic, 1)
+        );
+        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(fresh).unwrap();
+    }
+
     #[test]
     fn existing_state_is_kept_unless_replacing_it_is_asked_for() {
         let dir = unused_dir();
@@ -866,6 +1043,18 @@ mod tests {
             let malformed = join(join_options(&dir, token)).unwrap_err();
             assert_eq!(malformed.kind(), SetupErrorKind::InvalidInvite, "{token:?}");
         }
+        // An invite with no bootstrap peer at all names no one to dial.
+        let empty = Invite {
+            topic: iroh_gossip::TopicId::from_bytes([9; 32]),
+            bootstrap_peers: Vec::new(),
+        }
+        .to_string();
+        let unusable = join(join_options(&dir, &empty)).unwrap_err();
+        assert_eq!(unusable.kind(), SetupErrorKind::InvalidInvite);
+        assert_eq!(
+            format!("{unusable:#}"),
+            "invite contains no bootstrap peers"
+        );
         // A full invite is a sound invite that cannot take one more peer.
         let token = full_invite_token();
         let mut advertising = join_options(&dir, &token);

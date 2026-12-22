@@ -56,8 +56,9 @@ advertising, restart/failover/rejoin, owner-only protocol-v5 IPC hardening, and 
 EnvelopeV3 65,358/65,359-byte positional/file/stdin/chat plus subscription-boundary coverage. The
 inventory also includes CLI errors, streaming-send framing/failure/interruption
 checks against fake local IPC, peer directory, attachments, direct messages,
-idempotency, and a generated-archive/mock-download installer test. The current
-per-command budgets total 3,680 seconds (61 minutes 20 seconds).
+idempotency, restart of a sole bootstrap peer with its refused self-join, and a
+generated-archive/mock-download installer test. The current per-command budgets
+total 4,880 seconds (81 minutes 20 seconds).
 The workflow allows 130 minutes,
 including setup/build/cleanup, while the driver rejects an inventory above its
 115-minute command budget.
